@@ -6,7 +6,10 @@
 
 import type { Backend } from "./api";
 import type {
+  Change,
   Drive,
+  ItemInfo,
+  OperationProgress,
   Page,
   ProgressInfo,
   RowInfo,
@@ -136,6 +139,10 @@ const DRIVES: Drive[] = [
 export function mockBackend(): Backend {
   const hold = new URLSearchParams(location.search).has("hold");
   const progressHandlers = new Set<(p: ProgressInfo) => void>();
+  const operationHandlers = new Set<(p: OperationProgress) => void>();
+  let stopOperation = false;
+  // Ids for copies, far above anything the made-up tree uses.
+  let nextCopyId = 1_000_000;
   const finishedHandlers = new Set<(s: Summary) => void>();
 
   let root: Node | null = null;
@@ -207,6 +214,84 @@ export function mockBackend(): Backend {
       rows: rows.length,
     };
 
+  const find = (id: number, from: Node | null = root): Node | null => {
+    if (!from) return null;
+    if (from.id === id) return from;
+    for (const child of from.children) {
+      const found = find(id, child);
+      if (found) return found;
+    }
+    return null;
+  };
+
+  const must = (id: number): Node => {
+    const node = find(id);
+    if (!node) throw new Error("That item is no longer in the list.");
+    return node;
+  };
+
+  const pathOf = (node: Node): string =>
+    node.parent ? `${pathOf(node.parent).replace(/\\$/, "")}\\${node.name}` : node.name;
+
+  const isFolder = (node: Node) => node.isDir && !(node.flags & Flag.Link);
+
+  /** Adds what `node` weighs to every folder above it, or takes it away. */
+  const adjust = (node: Node, sign: 1 | -1) => {
+    const counted = node.isDir || !(node.flags & Flag.HardLinkDup);
+    for (let at = node.parent; at; at = at.parent) {
+      at.files += sign * (node.isDir ? node.files : 1);
+      at.dirs += sign * (node.isDir ? node.dirs + 1 : 0);
+      if (counted) {
+        at.size += sign * node.size;
+        at.allocated += sign * node.allocated;
+      }
+    }
+  };
+
+  const detach = (node: Node) => {
+    adjust(node, -1);
+    node.parent!.children = node.parent!.children.filter((c) => c !== node);
+  };
+
+  const attach = (node: Node, parent: Node) => {
+    node.parent = parent;
+    parent.children.push(node);
+    adjust(node, 1);
+  };
+
+  const clone = (node: Node, parent: Node | null): Node => {
+    const copy: Node = { ...node, id: nextCopyId++, parent, children: [] };
+    copy.children = node.children.map((child) => clone(child, copy));
+    return copy;
+  };
+
+  const freeName = (parent: Node, name: string, beside: boolean): string => {
+    const taken = (n: string) => parent.children.some((c) => c.name === n);
+    if (!taken(name)) return name;
+    const dot = name.lastIndexOf(".");
+    const [stem, ext] = dot > 0 ? [name.slice(0, dot), name.slice(dot)] : [name, ""];
+    for (let n = 1; ; n++) {
+      const suffix = beside ? (n === 1 ? " - Copy" : ` - Copy (${n})`) : ` (${n + 1})`;
+      if (!taken(stem + suffix + ext)) return stem + suffix + ext;
+    }
+  };
+
+  const change = (done: number, focus: number | null): Change => {
+    rebuild();
+    const index = focus === null ? -1 : rows.findIndex((r) => r.node.id === focus);
+    return {
+      summary: summary()!,
+      done,
+      problems: [],
+      moreProblems: 0,
+      cancelled: false,
+      focus,
+      focusIndex: index < 0 ? null : index,
+    };
+  };
+
+  const pause = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+
   const finish = (path: string) => {
     clearInterval(timer);
     timer = undefined;
@@ -273,6 +358,80 @@ export function mockBackend(): Backend {
       expanded = new Set(root ? [root.id] : []);
       rebuild();
       return rows.length;
+    },
+    item: async (id): Promise<ItemInfo> => {
+      const node = must(id);
+      return {
+        id,
+        name: node.name,
+        path: pathOf(node),
+        isDir: node.isDir,
+        isLink: (node.flags & Flag.Link) !== 0,
+        isRoot: node === root,
+        size: node.size,
+        allocated: node.allocated,
+        files: node.files,
+        dirs: node.dirs,
+      };
+    },
+    deleteItems: async (ids) => {
+      await pause(250);
+      for (const id of ids) {
+        const node = must(id);
+        if (node === root) throw new Error("The scanned folder itself cannot be changed here.");
+        detach(node);
+        expanded.delete(id);
+      }
+      return change(ids.length, null);
+    },
+    renameItem: async (id, name) => {
+      const node = must(id);
+      if (/[\\/:*?"<>|]/.test(name)) throw new Error("The name cannot contain that character.");
+      if (node.parent!.children.some((c) => c !== node && c.name === name))
+        throw new Error(`There is already an item named ${name} here.`);
+      node.name = name;
+      return change(1, id);
+    },
+    pasteItems: async (ids, dest, cut) => {
+      const target = must(dest);
+      const folder = isFolder(target) ? target : target.parent!;
+      stopOperation = false;
+      let focus: number | null = null;
+      let done = 0;
+      for (const id of ids) {
+        const node = must(id);
+        if (node === root) throw new Error("The scanned folder itself cannot be changed here.");
+        if (cut && node.parent === folder) continue;
+        // Pretend that it takes a moment, and say how far along it is.
+        const files = node.isDir ? node.files : 1;
+        for (let step = 1; step <= 8 && !stopOperation; step++) {
+          await pause(120);
+          const progress = { files: Math.round((files * step) / 8), bytes: (node.size * step) / 8 };
+          for (const handler of operationHandlers) handler(progress);
+        }
+        const beside = !cut && node.parent === folder;
+        const arrived = cut ? node : clone(node, null);
+        if (cut) detach(node);
+        arrived.name = freeName(folder, node.name, beside);
+        attach(arrived, folder);
+        focus ??= arrived.id;
+        done += 1;
+      }
+      if (focus !== null) expanded.add(folder.id);
+      return { ...change(done, focus), cancelled: stopOperation };
+    },
+    cancelOperation: async () => {
+      stopOperation = true;
+    },
+    refreshFolder: async (id) => {
+      await pause(300);
+      const node = must(id);
+      return change(1, isFolder(node) ? node.id : node.parent!.id);
+    },
+    revealItem: async () => {},
+    onOperationProgress: async (handler) => {
+      operationHandlers.add(handler);
+      return () => operationHandlers.delete(handler);
     },
     onProgress: async (handler) => {
       progressHandlers.add(handler);

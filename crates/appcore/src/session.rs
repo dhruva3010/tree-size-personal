@@ -1,3 +1,4 @@
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use serde::Serialize;
@@ -104,13 +105,18 @@ impl ProgressInfo {
     }
 }
 
+static NEXT_SERIAL: AtomicU64 = AtomicU64::new(1);
+
 /// A finished scan and the state of the tree view over it.
 pub struct Session {
-    tree: Tree,
-    view: View,
+    pub(crate) tree: Tree,
+    pub(crate) view: View,
     failures: Vec<ScanFailure>,
     elapsed: Duration,
     cancelled: bool,
+    /// Different for every session, so that work started on one result is
+    /// never applied to another.
+    pub(crate) serial: u64,
 }
 
 impl Session {
@@ -128,6 +134,7 @@ impl Session {
             failures,
             elapsed: outcome.elapsed,
             cancelled: outcome.cancelled,
+            serial: NEXT_SERIAL.fetch_add(1, Ordering::Relaxed),
         }
     }
 
@@ -218,7 +225,7 @@ impl Session {
             name: self.tree.name(id).into_owned(),
             is_dir: node.is_dir(),
             expanded: self.view.is_expanded(id),
-            expandable: node.child_count() > 0,
+            expandable: self.tree.has_children(id),
             size: node.size,
             allocated: node.allocated,
             files: node.files,

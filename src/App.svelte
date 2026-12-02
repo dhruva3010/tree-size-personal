@@ -1,5 +1,7 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import Activity from "./lib/Activity.svelte";
+  import ConfirmDelete from "./lib/ConfirmDelete.svelte";
   import DriveList from "./lib/DriveList.svelte";
   import Icon from "./lib/Icon.svelte";
   import ScanProgress from "./lib/ScanProgress.svelte";
@@ -27,7 +29,11 @@
       <DriveList compact />
     {/if}
     <div class="spacer"></div>
-    <button class="button" onclick={chooseFolder} disabled={app.phase === "scanning"}>
+    <button
+      class="button"
+      onclick={chooseFolder}
+      disabled={app.phase === "scanning" || app.busy !== null}
+    >
       <Icon name="open" />
       Choose folder
     </button>
@@ -84,6 +90,10 @@
           {/each}
         </ul>
       </div>
+    {/if}
+    <Activity />
+    {#if app.confirm}
+      <ConfirmDelete />
     {/if}
   {/if}
 </div>

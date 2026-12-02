@@ -1,8 +1,8 @@
 # tree-size-personal
 
 A fast, memory efficient disk space analyzer for Windows, written in Rust. It
-shows where disk space goes, largest first, and is being built towards a full
-app that can also delete, rename, copy and move what it finds.
+shows where disk space goes, largest first, and can delete, rename, copy and
+move what it finds, with the sizes following along without a new scan.
 
 ## Status
 
@@ -10,8 +10,8 @@ app that can also delete, rename, copy and move what it finds.
 | --- | --- | --- |
 | 1 | Scan engine and command line tool | Done |
 | 2 | Desktop app (Tauri) with a size-sorted tree | Done |
-| 3 | File management: delete, rename, copy, cut and paste | Next |
-| 4 | Optional extras: admin "turbo" scan, treemap, installer | Planned |
+| 3 | File management: delete, rename, copy, cut and paste | Done |
+| 4 | Optional extras: admin "turbo" scan, treemap, installer | Next, if wanted |
 
 ## Layout
 
@@ -43,6 +43,42 @@ first. Click a column heading to sort by it. Double-click a folder, or use the
 arrow keys, to open and close it. Starting the app with a folder as its
 argument scans that folder straight away.
 
+### Managing files
+
+Right-click a row, or select it and use the keyboard:
+
+| Action | Key | What it does |
+| --- | --- | --- |
+| Move to Recycle Bin | `Del` | Asks first. The item can be restored from the Recycle Bin. |
+| Delete permanently | `Shift+Del` | Asks first, in red. This cannot be undone. |
+| Rename | `F2` | Edits the name in place. `Enter` accepts, `Esc` cancels. |
+| Copy, Cut, Paste | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Pastes into the selected folder, or next to the selected file. |
+| Read this folder again | `F5` | Picks up changes other programs made in that folder. |
+| Show in File Explorer | | Opens the folder with the item selected. |
+| Copy path | | Puts the full path on the clipboard. |
+
+After each of these the sizes of every folder above are corrected at once.
+Nothing is scanned again, except a folder that just arrived by a copy or move.
+
+The app is careful with your files:
+
+- It never replaces anything. If a name is taken, a pasted item is called
+  `name - Copy` or `name (2)`, and a rename to a taken name is refused.
+- The scanned folder itself cannot be deleted, renamed or moved from inside
+  the app.
+- Before it deletes, renames or moves something, it checks that the item is
+  still what the scan saw. If a file has since become a folder, or the other
+  way round, it stops and asks you to read the folder again.
+- If the Recycle Bin cannot take an item, for example because it is too
+  large, the delete fails and says so. It never turns into a permanent delete.
+- A junction or symbolic link is removed as a link. What it points to is not
+  touched, and links inside a folder are not followed when copying.
+- A move to another drive only removes the original once every part of it
+  has been copied.
+
+Copy and cut work inside the app. They do not use the Windows clipboard, so
+you cannot paste into File Explorer from here, or the other way round.
+
 The interface also runs on its own in a browser with made-up data, which is
 the quick way to work on how it looks: `npm run dev`, then open
 `http://localhost:1420`.
@@ -67,6 +103,13 @@ files costs the same as scrolling one with ten.
 
 The window may call the app's own commands and nothing else. There is no
 shell access, no file system access from the interface, and no remote content.
+
+File management lives in `crates/appcore`: `fileops.rs` is the part that
+touches the disk, and `manage.rs` ties it to the scan result. Each action
+looks up what to act on, does the work on disk without holding the result
+locked, and then updates the tree. The tree keeps its ids through all of
+this: a removed item is only marked as gone, and new items are added at the
+end, so the interface can keep referring to rows by id.
 
 ## How the engine works
 

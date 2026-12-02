@@ -1,7 +1,27 @@
 // What the whole interface knows, and the actions that change it.
 
 import { backend } from "./api";
-import type { Drive, ProgressInfo, ScanFailure, SortKey, Summary } from "./types";
+import { bytes } from "./format";
+import type {
+  Change,
+  Drive,
+  ItemInfo,
+  OperationProgress,
+  ProblemInfo,
+  ProgressInfo,
+  ScanFailure,
+  SortKey,
+  Summary,
+} from "./types";
+
+/** A short message about what a file operation did, or could not do. */
+export interface Notice {
+  tone: "ok" | "warn";
+  text: string;
+  problems: ProblemInfo[];
+  /** Problems beyond the ones listed. */
+  more: number;
+}
 
 export const app = $state({
   phase: "idle" as "idle" | "scanning" | "ready",
@@ -19,6 +39,22 @@ export const app = $state({
   descending: true,
   /** Folders that could not be read, once asked for. */
   failures: null as ScanFailure[] | null,
+
+  /** The row that is selected in the tree. */
+  selectedId: null as number | null,
+  /** A row to scroll to, once the rows have been read again. */
+  scrollTo: null as number | null,
+  /** A row to select by its place in the list, once the rows have been read again. */
+  selectIndex: null as number | null,
+  /** The item that was copied or cut inside the app, waiting to be pasted. */
+  clipboard: null as { id: number; name: string; cut: boolean } | null,
+  /** The row whose name is being edited. */
+  renamingId: null as number | null,
+  /** A delete waiting for a yes or no. */
+  confirm: null as { item: ItemInfo; permanent: boolean; index: number } | null,
+  /** The file operation that is running. */
+  busy: null as { label: string; progress: OperationProgress | null; cancellable: boolean } | null,
+  notice: null as Notice | null,
 });
 
 function message(error: unknown): string {
@@ -33,6 +69,12 @@ function showResult(summary: Summary) {
   // A new result always starts largest first.
   app.sortKey = "allocated";
   app.descending = true;
+  // Nothing from the previous result means anything in this one.
+  app.selectedId = null;
+  app.clipboard = null;
+  app.renamingId = null;
+  app.confirm = null;
+  app.notice = null;
   app.version += 1;
   app.phase = "ready";
 }
@@ -42,6 +84,9 @@ export async function init() {
     if (app.phase === "scanning") app.progress = progress;
   });
   await backend.onFinished(showResult);
+  await backend.onOperationProgress((progress) => {
+    if (app.busy) app.busy.progress = progress;
+  });
   await backend.onFailed((text) => {
     app.error = text;
     app.phase = "idle";
@@ -58,7 +103,8 @@ export async function init() {
 }
 
 export async function scan(path: string) {
-  if (app.phase === "scanning") return;
+  // A scan replaces the result that a running file operation is working on.
+  if (app.phase === "scanning" || app.busy) return;
   app.error = "";
   app.target = path;
   app.summary = null;
@@ -75,6 +121,7 @@ export async function scan(path: string) {
 }
 
 export async function chooseFolder() {
+  if (app.busy) return;
   const path = await backend.pickFolder();
   if (path) await scan(path);
 }
@@ -109,4 +156,205 @@ export async function collapseAll() {
 
 export async function toggleFailures() {
   app.failures = app.failures ? null : await backend.failures();
+}
+
+// File management. Every action below runs one operation on the Rust side,
+// which answers with the new totals, and then has the rows read again.
+
+let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+
+function notify(notice: Notice | null) {
+  clearTimeout(noticeTimer);
+  app.notice = notice;
+  // Good news goes away by itself. Problems stay until they are dismissed.
+  if (notice?.tone === "ok") noticeTimer = setTimeout(() => (app.notice = null), 5000);
+}
+
+export function dismissNotice() {
+  notify(null);
+}
+
+function applyChange(change: Change) {
+  app.summary = change.summary;
+  app.total = change.summary.rows;
+  if (change.focus !== null) {
+    app.selectedId = change.focus;
+    app.scrollTo = change.focusIndex;
+  }
+  app.version += 1;
+}
+
+/**
+ * Runs one file operation and shows how it went. `describe` words the
+ * result when nothing went wrong, or returns "" to say nothing.
+ */
+async function run(
+  label: string,
+  cancellable: boolean,
+  work: () => Promise<Change>,
+  describe: (change: Change) => string,
+  /** Runs on success, just before the rows are read again. */
+  settle?: (change: Change) => void,
+): Promise<Change | null> {
+  if (app.busy || app.phase !== "ready") return null;
+  app.busy = { label, progress: null, cancellable };
+  notify(null);
+  try {
+    const change = await work();
+    settle?.(change);
+    applyChange(change);
+    const failed = change.problems.length + change.moreProblems;
+    if (failed > 0) {
+      const done = describe(change);
+      const what = failed === 1 ? "One thing could not be done." : `${failed} things could not be done.`;
+      notify({
+        tone: "warn",
+        text: done ? `${done} ${what}` : what,
+        problems: change.problems,
+        more: change.moreProblems,
+      });
+    } else {
+      const text = describe(change);
+      if (text) notify({ tone: "ok", text, problems: [], more: 0 });
+    }
+    return change;
+  } catch (error) {
+    notify({ tone: "warn", text: message(error), problems: [], more: 0 });
+    // The operation may have corrected the list before it gave up.
+    const summary = await backend.summary();
+    if (summary) {
+      app.summary = summary;
+      app.total = summary.rows;
+    }
+    app.version += 1;
+    return null;
+  } finally {
+    app.busy = null;
+  }
+}
+
+export async function cancelOperation() {
+  await backend.cancelOperation();
+}
+
+/** Asks whether to delete the item on row `index`. Nothing is deleted yet. */
+export async function askDelete(id: number, permanent: boolean, index: number) {
+  if (app.busy) return;
+  try {
+    const item = await backend.item(id);
+    if (item.isRoot) {
+      notify({ tone: "warn", text: "The scanned folder itself cannot be deleted here.", problems: [], more: 0 });
+      return;
+    }
+    app.confirm = { item, permanent, index };
+  } catch (error) {
+    notify({ tone: "warn", text: message(error), problems: [], more: 0 });
+  }
+}
+
+export async function confirmDelete() {
+  const pending = app.confirm;
+  if (!pending) return;
+  app.confirm = null;
+  const { item, permanent, index } = pending;
+  await run(
+    permanent ? `Deleting ${item.name}` : `Moving ${item.name} to the Recycle Bin`,
+    false,
+    () => backend.deleteItems([item.id], permanent),
+    (change) => {
+      if (change.done === 0) {
+        return change.problems.length > 0 ? "" : `${item.name} was already gone, so it was taken off the list.`;
+      }
+      const where = permanent ? "Deleted" : "Moved to the Recycle Bin:";
+      const freed = !permanent
+        ? " Space is freed once the Recycle Bin is emptied."
+        : item.allocated > 0
+          ? ` ${bytes(item.allocated)} freed.`
+          : "";
+      return `${where} ${item.name}.${freed}`;
+    },
+    () => {
+      // What was copied or cut may have been inside what is gone now.
+      app.clipboard = null;
+      // Keep the selection where it was, on whatever row moved up.
+      app.selectedId = null;
+      app.selectIndex = index;
+    },
+  );
+}
+
+export function startRename(id: number) {
+  if (!app.busy) app.renamingId = id;
+}
+
+export async function commitRename(id: number, oldName: string, newName: string) {
+  app.renamingId = null;
+  const name = newName.trim();
+  if (name === "" || name === oldName) return;
+  const change = await run(`Renaming ${oldName}`, false, () => backend.renameItem(id, name), () => "");
+  if (change && app.clipboard?.id === id) app.clipboard.name = name;
+}
+
+export function copyItem(id: number, name: string, cut: boolean) {
+  app.clipboard = { id, name, cut };
+}
+
+/** Pastes what was copied or cut into `dest`, or into the folder `dest` is in. */
+export async function paste(dest: number) {
+  const clip = app.clipboard;
+  if (!clip) return;
+  const change = await run(
+    clip.cut ? `Moving ${clip.name}` : `Copying ${clip.name}`,
+    true,
+    () => backend.pasteItems([clip.id], dest, clip.cut),
+    (change) => {
+      if (change.cancelled) return "Stopped. What was already copied has been kept.";
+      if (change.done === 0) {
+        return change.problems.length > 0 ? "" : `${clip.name} is already in this folder.`;
+      }
+      return clip.cut ? `Moved ${clip.name}.` : `Copied ${clip.name}.`;
+    },
+  );
+  // What was cut has moved, or is no longer where the list had it.
+  if (clip.cut && (change === null || change.done > 0)) app.clipboard = null;
+}
+
+export async function refreshFolder(id: number) {
+  await run("Reading the folder again", false, () => backend.refreshFolder(id), () => "");
+}
+
+export async function reveal(id: number) {
+  try {
+    await backend.revealItem(id);
+  } catch (error) {
+    notify({ tone: "warn", text: message(error), problems: [], more: 0 });
+  }
+}
+
+/** Puts text on the system clipboard. */
+async function writeClipboard(text: string) {
+  try {
+    await navigator.clipboard.writeText(text);
+  } catch {
+    // The older way, for a web view that will not hand out the clipboard.
+    const box = document.createElement("textarea");
+    box.value = text;
+    box.style.position = "fixed";
+    box.style.opacity = "0";
+    document.body.append(box);
+    box.select();
+    const copied = document.execCommand("copy");
+    box.remove();
+    if (!copied) throw new Error("the clipboard is not available");
+  }
+}
+
+export async function copyPath(id: number) {
+  try {
+    const item = await backend.item(id);
+    await writeClipboard(item.path);
+    notify({ tone: "ok", text: "Path copied.", problems: [], more: 0 });
+  } catch (error) {
+    notify({ tone: "warn", text: `The path could not be copied: ${message(error)}`, problems: [], more: 0 });
+  }
 }

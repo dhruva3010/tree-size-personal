@@ -2,10 +2,12 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
-use std::ffi::OsString;
-use std::ops::Range;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
+use std::io;
 use std::path::{Path, PathBuf};
 
+use crate::links::NO_LINK;
 use crate::platform;
 
 /// Index of a node in a [`Tree`].
@@ -32,6 +34,9 @@ pub mod flags {
     pub const SPARSE: u16 = 1 << 7;
     /// A cloud placeholder whose data is not (fully) stored on this disk.
     pub const CLOUD: u16 = 1 << 8;
+    /// The item has been deleted or moved away since the scan. Such a node is
+    /// never listed as a child and is not part of any total.
+    pub const REMOVED: u16 = 1 << 15;
 }
 
 /// One file or folder.
@@ -74,15 +79,6 @@ impl Node {
         self.flags & flag != 0
     }
 
-    /// Number of direct children.
-    pub fn child_count(&self) -> u32 {
-        if self.is_dir() {
-            self.child_count
-        } else {
-            0
-        }
-    }
-
     /// For a file, the identity that all hard links to the same data share,
     /// or `links::NO_LINK` if it is not known. Not meaningful for a folder.
     pub(crate) fn link_id(&self) -> u64 {
@@ -114,10 +110,29 @@ pub enum SortKey {
 /// Nodes live in one flat array and the children of a folder sit next to each
 /// other, so a folder only stores where its children start and how many there
 /// are. A child always has a higher index than its parent.
+///
+/// After the scan the tree can follow changes on disk: [`Tree::remove`],
+/// [`Tree::rename`] and [`crate::refresh_children`]. Ids stay valid through
+/// all of them. A removed node keeps its slot and is flagged, and anything
+/// added later goes at the end of the array and is listed in `added`.
 pub struct Tree {
     pub(crate) nodes: Vec<Node>,
     pub(crate) names: Vec<u8>,
     pub(crate) root_path: PathBuf,
+    /// Children added after the scan, by parent. They cannot join the
+    /// parent's own block of children, which has no room to grow.
+    pub(crate) added: HashMap<NodeId, Vec<NodeId>>,
+    /// Link identities that more than one node shares.
+    pub(crate) multi_links: HashSet<u64>,
+}
+
+/// Sizes and counts that a node contributes to every folder above it.
+#[derive(Clone, Copy)]
+struct Totals {
+    size: u64,
+    allocated: u64,
+    files: u32,
+    dirs: u32,
 }
 
 impl Tree {
@@ -140,13 +155,27 @@ impl Tree {
     }
 
     /// Ids of the direct children of `id`, in the order they were found.
-    pub fn children(&self, id: NodeId) -> Range<NodeId> {
+    pub fn children(&self, id: NodeId) -> impl Iterator<Item = NodeId> + '_ {
         let n = &self.nodes[id as usize];
-        if !n.is_dir() || n.child_count == 0 {
-            0..0
-        } else {
+        let block = if n.is_dir() && n.child_count > 0 {
             n.first_child..n.first_child + n.child_count
-        }
+        } else {
+            0..0
+        };
+        let added = self.added.get(&id).map_or(&[][..], Vec::as_slice);
+        block
+            .chain(added.iter().copied())
+            .filter(|&c| !self.nodes[c as usize].has(flags::REMOVED))
+    }
+
+    /// Whether `id` is a folder with something in it.
+    pub fn has_children(&self, id: NodeId) -> bool {
+        self.children(id).next().is_some()
+    }
+
+    /// Number of direct children of `id`.
+    pub fn child_count(&self, id: NodeId) -> usize {
+        self.children(id).count()
     }
 
     /// The direct children of `id`, sorted by `key`. Ties are broken by name.
@@ -223,13 +252,279 @@ impl Tree {
 
     /// Bytes of memory held by the tree.
     pub fn memory_bytes(&self) -> usize {
-        self.nodes.capacity() * std::mem::size_of::<Node>() + self.names.capacity()
+        let added: usize = (self.added.values())
+            .map(|v| v.capacity() * std::mem::size_of::<NodeId>())
+            .sum();
+        self.nodes.capacity() * std::mem::size_of::<Node>() + self.names.capacity() + added
+    }
+
+    /// Takes `id` and everything below it out of the tree, as after deleting
+    /// it or moving it away. Folder totals above it shrink to match.
+    ///
+    /// If a removed file was the counted one of several hard links and
+    /// another link is still in the tree, that link is counted from now on,
+    /// because the data is still on disk. Removing the root does nothing.
+    ///
+    /// On NTFS a file's record number can be used again once the file is
+    /// deleted. If files were deleted behind the tree's back, a later file
+    /// can therefore look like a hard link to one of them until a new scan.
+    pub fn remove(&mut self, id: NodeId) {
+        let node = self.nodes[id as usize];
+        if id == ROOT || node.has(flags::REMOVED) {
+            return;
+        }
+
+        // Link identity to the sizes of the data, for counted links that go.
+        let mut lost_links = HashMap::new();
+        let mut stack = vec![id];
+        while let Some(current) = stack.pop() {
+            let below: Vec<NodeId> = self.children(current).collect();
+            stack.extend(below);
+            let n = &mut self.nodes[current as usize];
+            n.flags |= flags::REMOVED;
+            if !n.is_dir() && !n.has(flags::HARDLINK_DUP) && self.multi_links.contains(&n.link_id())
+            {
+                lost_links.insert(n.link_id(), (n.size, n.allocated));
+            }
+            self.added.remove(&current);
+        }
+        self.adjust(node.parent, Self::contribution(&node), false);
+
+        if lost_links.is_empty() {
+            return;
+        }
+        for i in 0..self.nodes.len() {
+            let n = self.nodes[i];
+            let waiting = !n.is_dir()
+                && n.flags & (flags::REMOVED | flags::HARDLINK_DUP) == flags::HARDLINK_DUP;
+            if !waiting {
+                continue;
+            }
+            // The sizes come from the link that was counted: they describe
+            // the same data, and the listing entry of another name for it
+            // can be out of date on NTFS.
+            if let Some((size, allocated)) = lost_links.remove(&n.link_id()) {
+                let promoted = &mut self.nodes[i];
+                promoted.flags &= !flags::HARDLINK_DUP;
+                promoted.size = size;
+                promoted.allocated = allocated;
+                let totals = Totals {
+                    size,
+                    allocated,
+                    files: 0,
+                    dirs: 0,
+                };
+                self.adjust(n.parent, totals, true);
+                if lost_links.is_empty() {
+                    break;
+                }
+            }
+        }
+    }
+
+    /// Gives `id` a new name, as after renaming it on disk. Renaming the
+    /// root does nothing.
+    pub fn rename(&mut self, id: NodeId, name: &OsStr) -> io::Result<()> {
+        if id == ROOT {
+            return Ok(());
+        }
+        let (name_off, name_len) = self.store_name(&platform::os_to_bytes(name))?;
+        let node = &mut self.nodes[id as usize];
+        node.name_off = name_off;
+        node.name_len = name_len;
+        Ok(())
+    }
+
+    /// Adds a file, or a folder that is not looked into, under `parent`.
+    /// `first_seen` says whether its data is not yet counted elsewhere.
+    pub(crate) fn add_leaf(
+        &mut self,
+        parent: NodeId,
+        name: &[u8],
+        entry: &platform::RawEntry,
+        first_seen: bool,
+    ) -> io::Result<NodeId> {
+        self.check_room(1, name.len())?;
+        let (name_off, name_len) = self.store_name(name)?;
+        let is_dir = entry.flags & flags::DIR != 0;
+        let (first_child, child_count) = if is_dir {
+            (0, 0)
+        } else {
+            Node::link_fields(entry.link_id)
+        };
+        let mut node_flags = entry.flags;
+        if !is_dir && !first_seen {
+            node_flags |= flags::HARDLINK_DUP;
+            self.multi_links.insert(entry.link_id);
+        }
+        let node = Node {
+            size: entry.size,
+            allocated: entry.allocated,
+            name_off,
+            parent,
+            first_child,
+            child_count,
+            files: 0,
+            dirs: 0,
+            mtime: entry.mtime,
+            name_len,
+            flags: node_flags,
+        };
+        let id = self.nodes.len() as NodeId;
+        self.nodes.push(node);
+        self.added.entry(parent).or_default().push(id);
+        self.adjust(parent, Self::contribution(&node), true);
+        Ok(id)
+    }
+
+    /// Adds a freshly scanned folder under `parent`, with the given name.
+    /// Returns the id its root now has.
+    pub(crate) fn graft(&mut self, parent: NodeId, sub: Tree, name: &[u8]) -> io::Result<NodeId> {
+        self.check_room(sub.nodes.len(), sub.names.len() + name.len())?;
+
+        // Files in the new folder that are hard links to files already in the
+        // tree must not be counted a second time.
+        let candidates: HashSet<u64> = (sub.nodes.iter())
+            .filter(|n| !n.is_dir() && !n.has(flags::HARDLINK_DUP) && n.link_id() != NO_LINK)
+            .map(Node::link_id)
+            .collect();
+        let known = self.live_links(&candidates);
+
+        let base = self.nodes.len() as NodeId;
+        let name_base = self.names.len() as u32;
+        self.names.extend_from_slice(&sub.names);
+        let (root_name_off, root_name_len) = self.store_name(name)?;
+
+        self.nodes.reserve(sub.nodes.len());
+        for (i, mut n) in sub.nodes.into_iter().enumerate() {
+            if i == 0 {
+                n.parent = parent;
+                n.name_off = root_name_off;
+                n.name_len = root_name_len;
+            } else {
+                n.parent += base;
+                n.name_off += name_base;
+            }
+            if n.is_dir() {
+                if n.child_count > 0 {
+                    n.first_child += base;
+                }
+                // Totals are rebuilt below, once duplicates are marked.
+                (n.size, n.allocated, n.files, n.dirs) = (0, 0, 0, 0);
+            } else if known.contains(&n.link_id()) {
+                n.flags |= flags::HARDLINK_DUP;
+            }
+            self.nodes.push(n);
+        }
+        for (dir, children) in sub.added {
+            let moved = children.into_iter().map(|c| c + base).collect();
+            self.added.insert(dir + base, moved);
+        }
+        self.multi_links.extend(sub.multi_links);
+        self.multi_links.extend(known);
+
+        self.roll_up(base);
+        self.added.entry(parent).or_default().push(base);
+        let root = self.nodes[base as usize];
+        self.adjust(parent, Self::contribution(&root), true);
+        Ok(base)
+    }
+
+    /// Which of `candidates` are the link identity of a file in the tree.
+    pub(crate) fn live_links(&self, candidates: &HashSet<u64>) -> HashSet<u64> {
+        if candidates.is_empty() {
+            return HashSet::new();
+        }
+        (self.nodes.iter())
+            .filter(|n| !n.is_dir() && !n.has(flags::REMOVED))
+            .map(Node::link_id)
+            .filter(|id| candidates.contains(id))
+            .collect()
+    }
+
+    /// What `node` adds to the totals of every folder above it.
+    fn contribution(node: &Node) -> Totals {
+        if node.is_dir() {
+            Totals {
+                size: node.size,
+                allocated: node.allocated,
+                files: node.files,
+                dirs: 1 + node.dirs,
+            }
+        } else if node.has(flags::HARDLINK_DUP) {
+            Totals {
+                size: 0,
+                allocated: 0,
+                files: 1,
+                dirs: 0,
+            }
+        } else {
+            Totals {
+                size: node.size,
+                allocated: node.allocated,
+                files: 1,
+                dirs: 0,
+            }
+        }
+    }
+
+    /// Adds `totals` to, or takes them from, `from` and every folder above it.
+    fn adjust(&mut self, from: NodeId, totals: Totals, add: bool) {
+        let mut current = from;
+        loop {
+            let n = &mut self.nodes[current as usize];
+            if add {
+                n.size += totals.size;
+                n.allocated += totals.allocated;
+                n.files += totals.files;
+                n.dirs += totals.dirs;
+            } else {
+                n.size = n.size.saturating_sub(totals.size);
+                n.allocated = n.allocated.saturating_sub(totals.allocated);
+                n.files = n.files.saturating_sub(totals.files);
+                n.dirs = n.dirs.saturating_sub(totals.dirs);
+            }
+            if current == ROOT {
+                break;
+            }
+            current = n.parent;
+        }
+    }
+
+    /// Fails if `nodes` more nodes or `name_bytes` more bytes of names would
+    /// outgrow the 32 bit ids and offsets.
+    fn check_room(&self, nodes: usize, name_bytes: usize) -> io::Result<()> {
+        let fits = self.nodes.len() + nodes < NodeId::MAX as usize
+            && self.names.len() + name_bytes <= u32::MAX as usize;
+        if fits {
+            Ok(())
+        } else {
+            Err(io::Error::new(
+                io::ErrorKind::OutOfMemory,
+                "too many files for one scan",
+            ))
+        }
+    }
+
+    /// Appends `name` to the pool of names and returns where it is.
+    fn store_name(&mut self, name: &[u8]) -> io::Result<(u32, u16)> {
+        let len = u16::try_from(name.len())
+            .map_err(|_| io::Error::new(io::ErrorKind::InvalidInput, "the name is too long"))?;
+        self.check_room(0, name.len())?;
+        let offset = self.names.len() as u32;
+        self.names.extend_from_slice(name);
+        Ok((offset, len))
     }
 
     /// Adds every node's sizes and counts to its parent. Children always come
     /// after their parent, so one backwards pass covers the whole tree.
     pub(crate) fn finalize(&mut self) {
-        for i in (1..self.nodes.len()).rev() {
+        self.roll_up(ROOT);
+    }
+
+    /// The same for the nodes after `start`, which must all lie below it.
+    fn roll_up(&mut self, start: NodeId) {
+        for i in (start as usize + 1..self.nodes.len()).rev() {
             let n = self.nodes[i];
             let p = &mut self.nodes[n.parent as usize];
             if n.is_dir() {
@@ -255,7 +550,9 @@ fn cmp_names(a: &[u8], b: &[u8]) -> Ordering {
     lower_a.cmp(lower_b).then_with(|| a.cmp(b))
 }
 
-fn display_path(path: &Path) -> String {
+/// `path` the way File Explorer shows it, without the `\\?\` in front that
+/// Windows uses for long paths.
+pub fn display_path(path: &Path) -> String {
     let s = path.to_string_lossy();
     if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
         format!(r"\\{rest}")
@@ -278,6 +575,8 @@ pub(crate) mod tests {
                 nodes: Vec::new(),
                 names: Vec::new(),
                 root_path: PathBuf::from("root"),
+                added: HashMap::new(),
+                multi_links: HashSet::new(),
             });
             b.push(ROOT, "", flags::DIR, 0, 0);
             b
@@ -401,7 +700,8 @@ pub(crate) mod tests {
         );
         assert_eq!(t.parent(x), Some(deep));
         assert_eq!(t.parent(ROOT), None);
-        assert_eq!(t.children(x), 0..0);
+        assert_eq!(t.child_count(x), 0);
+        assert!(!t.has_children(x));
         assert_eq!(t.name(ROOT), "root");
     }
 

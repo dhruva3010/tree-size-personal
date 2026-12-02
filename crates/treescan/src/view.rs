@@ -79,7 +79,7 @@ impl View {
         let Some(&row) = self.rows.get(index) else {
             return 0;
         };
-        if tree.node(row.id).child_count() == 0 || !self.expanded.insert(row.id) {
+        if !tree.has_children(row.id) || !self.expanded.insert(row.id) {
             return 0;
         }
         let mut added = Vec::new();
@@ -137,6 +137,15 @@ impl View {
     /// Collapses everything except the root.
     pub fn collapse_all(&mut self, tree: &Tree) {
         self.expanded.clear();
+        self.expanded.insert(ROOT);
+        self.rebuild(tree);
+    }
+
+    /// Rebuilds the rows after the tree itself has changed. Folders stay
+    /// expanded, and anything that was removed disappears.
+    pub fn refresh(&mut self, tree: &Tree) {
+        self.expanded
+            .retain(|&id| !tree.node(id).has(crate::tree::flags::REMOVED));
         self.expanded.insert(ROOT);
         self.rebuild(tree);
     }
