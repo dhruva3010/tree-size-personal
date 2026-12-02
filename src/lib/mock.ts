@@ -374,15 +374,31 @@ export function mockBackend(): Backend {
         dirs: node.dirs,
       };
     },
-    deleteItems: async (ids) => {
-      await pause(250);
+    deleteItems: async (ids, permanent) => {
+      stopOperation = false;
+      let done = 0;
       for (const id of ids) {
         const node = must(id);
         if (node === root) throw new Error("The scanned folder itself cannot be changed here.");
+        // Pretend that it takes a moment. Only a permanent delete says how
+        // far along it is, as in the real app.
+        const files = node.isDir ? node.files : 1;
+        const steps = files > 1 ? 14 : 2;
+        for (let step = 1; step <= steps && !stopOperation; step++) {
+          await pause(140);
+          if (!permanent) continue;
+          const progress = {
+            files: Math.round((files * step) / steps),
+            bytes: (node.size * step) / steps,
+          };
+          for (const handler of operationHandlers) handler(progress);
+        }
+        if (stopOperation) break;
         detach(node);
         expanded.delete(id);
+        done += 1;
       }
-      return change(ids.length, null);
+      return { ...change(done, null), cancelled: stopOperation };
     },
     renameItem: async (id, name) => {
       const node = must(id);
