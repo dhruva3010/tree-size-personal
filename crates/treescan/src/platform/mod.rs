@@ -21,6 +21,7 @@ pub(crate) use self::unix::*;
 compile_error!("treescan supports Windows and Unix only");
 
 /// One directory entry as read from the OS, before it becomes a tree node.
+#[derive(Clone)]
 pub(crate) struct RawEntry {
     pub size: u64,
     pub allocated: u64,

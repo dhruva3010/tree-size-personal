@@ -56,7 +56,7 @@ fn totals_counts_sorting_and_paths() {
     assert_eq!(tree.node(docs).size, 250_003);
     assert_eq!(tree.node(docs).files, 2);
     assert_eq!(tree.node(docs).dirs, 1);
-    assert_eq!(tree.node(docs).child_count(), 2);
+    assert_eq!(tree.child_count(docs), 2);
 
     let a = child(tree, ROOT, "a.bin");
     let a_node = tree.node(a);
@@ -148,7 +148,7 @@ fn links_are_listed_but_not_followed() {
     let tree = &outcome.tree;
     let link = child(tree, ROOT, "link");
     assert!(tree.node(link).has(flags::LINK));
-    assert_eq!(tree.node(link).child_count(), 0);
+    assert_eq!(tree.child_count(link), 0);
 
     // The link itself may have a few bytes of its own, but nothing behind it
     // is counted.

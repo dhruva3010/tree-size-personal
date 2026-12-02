@@ -19,6 +19,9 @@ mod tree;
 mod view;
 mod wtf8;
 
-pub use scan::{scan, Progress, ProgressSnapshot, ScanError, ScanOptions, ScanOutcome};
-pub use tree::{flags, Node, NodeId, SortKey, Tree, ROOT};
+pub use scan::{
+    refresh_children, scan, Progress, ProgressSnapshot, Refreshed, ScanError, ScanOptions,
+    ScanOutcome,
+};
+pub use tree::{display_path, flags, Node, NodeId, SortKey, Tree, ROOT};
 pub use view::{Row, View};

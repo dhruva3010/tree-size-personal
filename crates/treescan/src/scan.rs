@@ -7,7 +7,7 @@
 //! memory copy, so threads spend nearly all their time in the file system.
 
 use std::cell::Cell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -174,9 +174,11 @@ pub fn scan(root: &Path, options: &ScanOptions, progress: &Progress) -> io::Resu
         nodes,
         names,
         root_path,
+        added: HashMap::new(),
+        multi_links: multi_links.into_iter().collect(),
     };
     if !progress.is_cancelled() {
-        recheck_hard_links(&pool, &mut tree, multi_links);
+        recheck_hard_links(&pool, &mut tree);
     }
     drop(pool);
     tree.finalize();
@@ -324,11 +326,11 @@ fn append(
 /// compressed by Windows after it was linked, the other names can still show
 /// the old numbers. Asking the file directly gives every link the same,
 /// current answer, so totals do not depend on which link was found first.
-fn recheck_hard_links(pool: &rayon::ThreadPool, tree: &mut Tree, multi_links: Vec<u64>) {
-    if multi_links.is_empty() {
+fn recheck_hard_links(pool: &rayon::ThreadPool, tree: &mut Tree) {
+    if tree.multi_links.is_empty() {
         return;
     }
-    let multi: HashSet<u64> = multi_links.into_iter().collect();
+    let multi = std::mem::take(&mut tree.multi_links);
     let is_multi = |n: &Node| !n.is_dir() && multi.contains(&n.link_id());
 
     // One query per file, through the link that is being counted.
@@ -355,4 +357,81 @@ fn recheck_hard_links(pool: &rayon::ThreadPool, tree: &mut Tree, multi_links: Ve
             node.allocated = allocated;
         }
     }
+    tree.multi_links = multi;
+}
+
+/// What [`refresh_children`] changed.
+#[derive(Debug, Default)]
+pub struct Refreshed {
+    /// Nodes for items that were not in the tree before.
+    pub added: Vec<NodeId>,
+    /// Number of items that were in the tree but are gone from disk.
+    pub removed: usize,
+}
+
+/// Brings the direct children of the folder `dir` in line with what is on
+/// disk now: items that have appeared are scanned and added, and items that
+/// are gone are removed. Items that are still there are left as they are.
+///
+/// This is how the tree follows a copy or a move into a folder without the
+/// whole drive being scanned again.
+pub fn refresh_children(
+    tree: &mut Tree,
+    dir: NodeId,
+    options: &ScanOptions,
+) -> io::Result<Refreshed> {
+    if !tree.node(dir).is_dir() || tree.node(dir).has(flags::REMOVED | flags::LINK) {
+        return Err(io::Error::new(
+            io::ErrorKind::NotADirectory,
+            "only a folder that is in the tree can be refreshed",
+        ));
+    }
+    let path = tree.path(dir);
+    let (dir_path, _, volume) = platform::open_root(&path)?;
+    let mut buf = DirBuf::default();
+    platform::read_dir(&dir_path, &volume, &mut buf)?;
+    platform::refine(&dir_path, &mut buf);
+
+    let mut known: HashMap<Vec<u8>, NodeId> = tree
+        .children(dir)
+        .map(|c| (tree.name_bytes(c).to_vec(), c))
+        .collect();
+    let new: Vec<&platform::RawEntry> = (buf.entries.iter())
+        .filter(|e| known.remove(buf.name(e)).is_none())
+        .collect();
+
+    // New files that are hard links to files already in the tree must not be
+    // counted a second time.
+    let mut seen = match options.dedupe_hard_links {
+        true => tree.live_links(
+            &(new.iter())
+                .filter(|e| e.flags & flags::DIR == 0 && e.link_id != NO_LINK)
+                .map(|e| e.link_id)
+                .collect(),
+        ),
+        false => Default::default(),
+    };
+
+    let mut refreshed = Refreshed::default();
+    for entry in new {
+        let name = buf.name(entry);
+        let id = if entry.flags & flags::DIR != 0 && entry.flags & flags::LINK == 0 {
+            let folder = path.join(platform::bytes_to_os(name));
+            let outcome = scan(&folder, options, &Progress::new())?;
+            tree.graft(dir, outcome.tree, name)?
+        } else {
+            let countable = options.dedupe_hard_links
+                && entry.flags & flags::DIR == 0
+                && entry.link_id != NO_LINK;
+            let first_seen = !countable || seen.insert(entry.link_id);
+            tree.add_leaf(dir, name, entry, first_seen)?
+        };
+        refreshed.added.push(id);
+    }
+
+    refreshed.removed = known.len();
+    for id in known.into_values() {
+        tree.remove(id);
+    }
+    Ok(refreshed)
 }

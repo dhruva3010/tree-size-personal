@@ -118,3 +118,7 @@ pub(crate) fn file_sizes(path: &Path) -> io::Result<(u64, u64)> {
     let md = std::fs::symlink_metadata(path)?;
     Ok((md.len(), md.blocks() * 512))
 }
+
+pub(crate) fn os_to_bytes(name: &OsStr) -> Vec<u8> {
+    name.as_bytes().to_vec()
+}

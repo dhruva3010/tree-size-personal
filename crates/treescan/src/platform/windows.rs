@@ -408,3 +408,10 @@ fn query_sizes(path: &[u16]) -> io::Result<(u64, u64)> {
         info.AllocationSize.max(0) as u64,
     ))
 }
+
+pub(crate) fn os_to_bytes(name: &std::ffi::OsStr) -> Vec<u8> {
+    let wide: Vec<u16> = name.encode_wide().collect();
+    let mut bytes = Vec::with_capacity(wide.len());
+    push_wtf8(&mut bytes, &wide);
+    bytes
+}
