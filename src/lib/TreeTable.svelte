@@ -20,6 +20,7 @@
     startRename,
     toggle,
   } from "./state.svelte";
+  import { BIN, SHOW_IN_FILE_MANAGER } from "./platform";
   import { Flag, type RowInfo, type SortKey } from "./types";
 
   const ROW = 30;
@@ -141,7 +142,7 @@
     const isRoot = row.depth === 0;
     const clip = app.clipboard;
     return [
-      { label: "Show in File Explorer", icon: "reveal", action: () => reveal(row.id) },
+      { label: SHOW_IN_FILE_MANAGER, icon: "reveal", action: () => reveal(row.id) },
       { label: "Copy path", icon: "path", action: () => copyPath(row.id) },
       {
         label: "Read this folder again",
@@ -180,7 +181,7 @@
       },
       "separator",
       {
-        label: "Move to Recycle Bin",
+        label: `Move to ${BIN}`,
         icon: "trash",
         keys: "Del",
         disabled: isRoot,

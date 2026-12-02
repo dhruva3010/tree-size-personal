@@ -88,18 +88,34 @@ impl Problems {
     }
 }
 
-/// Checks that `name` can be the name of a file or folder on Windows.
+/// Checks that `name` can be the name of a file or folder.
+///
+/// On Windows that rules out a fair number of characters and a few names
+/// the system keeps for itself. Elsewhere only `/` is out.
 pub fn validate_name(name: &str) -> Result<(), String> {
-    const RESERVED: [&str; 22] = [
-        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
-        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
-    ];
     if name.is_empty() {
         return Err("The name cannot be empty.".to_owned());
     }
     if name == "." || name == ".." {
         return Err(format!("{name} is not a name."));
     }
+    if cfg!(windows) {
+        validate_windows_name(name)
+    } else if name.contains(['/', '\0']) {
+        Err("The name cannot contain /".to_owned())
+    } else if name.len() > 255 {
+        Err("The name is too long.".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg_attr(not(windows), allow(dead_code))]
+fn validate_windows_name(name: &str) -> Result<(), String> {
+    const RESERVED: [&str; 22] = [
+        "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+        "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    ];
     if let Some(bad) = name
         .chars()
         .find(|c| c.is_control() || r#"\/:*?"<>|"#.contains(*c))
@@ -183,26 +199,34 @@ fn remove_file(path: &Path) -> io::Result<()> {
     }
 }
 
-/// Moves `path` to the Recycle Bin, from where it can be restored.
+/// Moves `path` to the Recycle Bin (the Trash on Linux), from where it can
+/// be restored.
 ///
 /// If the Recycle Bin cannot take it (the item is too large, or the drive
 /// has none) this fails and the item stays where it is. It is never deleted
 /// for good instead.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "linux"))]
 pub fn recycle(path: &Path) -> Result<(), String> {
-    // The Recycle Bin is reached through COM, which is set up per thread and
-    // in one of two ways. A thread of our own cannot clash with whatever the
-    // calling thread has set up.
+    // On Windows the Recycle Bin is reached through COM, which is set up per
+    // thread and in one of two ways. A thread of our own cannot clash with
+    // whatever the calling thread has set up.
     let path = path.to_owned();
     std::thread::spawn(move || trash::delete(&path).map_err(|e| e.to_string()))
         .join()
-        .unwrap_or_else(|_| Err("The Recycle Bin could not be reached.".to_owned()))
+        .unwrap_or_else(|_| Err(format!("The {BIN} could not be reached.")))
 }
 
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "linux")))]
 pub fn recycle(_path: &Path) -> Result<(), String> {
-    Err("The Recycle Bin is only available on Windows.".to_owned())
+    Err(format!("The {BIN} is not available on this system."))
 }
+
+/// What the place for deleted files is called here.
+const BIN: &str = if cfg!(windows) {
+    "Recycle Bin"
+} else {
+    "Trash"
+};
 
 /// Gives `path` the name `new_name`, in the same folder. Returns the new
 /// path. Fails if something with that name is already there.
@@ -540,7 +564,20 @@ mod tests {
     }
 
     #[test]
-    fn names_are_checked() {
+    fn names_are_checked_everywhere() {
+        for good in ["a", "report.txt", ".gitignore", "a b", "números ü"] {
+            assert_eq!(validate_name(good), Ok(()), "{good}");
+        }
+        for bad in ["", ".", "..", "a/b"] {
+            assert!(validate_name(bad).is_err(), "{bad:?} should be refused");
+        }
+        assert!(validate_name(&"x".repeat(255)).is_ok());
+        assert!(validate_name(&"x".repeat(256)).is_err());
+    }
+
+    #[test]
+    fn windows_names_are_checked() {
+        let validate_name = validate_windows_name;
         for good in [
             "a",
             "report.txt",
@@ -553,9 +590,6 @@ mod tests {
             assert_eq!(validate_name(good), Ok(()), "{good}");
         }
         for bad in [
-            "",
-            ".",
-            "..",
             "a/b",
             "a\\b",
             "a:b",
@@ -586,7 +620,7 @@ mod tests {
         write(&root.join("b.txt"), 20);
 
         assert!(rename(&root.join("a.txt"), "b.txt").is_err());
-        assert!(rename(&root.join("a.txt"), "bad?.txt").is_err());
+        assert!(rename(&root.join("a.txt"), "bad/name.txt").is_err());
         assert_eq!(fs::metadata(root.join("b.txt")).unwrap().len(), 20);
 
         let renamed = rename(&root.join("a.txt"), "c.txt").unwrap();
@@ -635,7 +669,7 @@ mod tests {
         assert!(delete_permanently(&root.join("missing")).is_err());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn recycling_takes_the_item_away() {
         let (_guard, root) = temp();

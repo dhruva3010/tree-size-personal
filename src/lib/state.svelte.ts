@@ -2,6 +2,7 @@
 
 import { backend } from "./api";
 import { bytes } from "./format";
+import { BIN } from "./platform";
 import type {
   Change,
   Drive,
@@ -258,16 +259,16 @@ export async function confirmDelete() {
   app.confirm = null;
   const { item, permanent, index } = pending;
   await run(
-    permanent ? `Deleting ${item.name}` : `Moving ${item.name} to the Recycle Bin`,
+    permanent ? `Deleting ${item.name}` : `Moving ${item.name} to the ${BIN}`,
     false,
     () => backend.deleteItems([item.id], permanent),
     (change) => {
       if (change.done === 0) {
         return change.problems.length > 0 ? "" : `${item.name} was already gone, so it was taken off the list.`;
       }
-      const where = permanent ? "Deleted" : "Moved to the Recycle Bin:";
+      const where = permanent ? "Deleted" : `Moved to the ${BIN}:`;
       const freed = !permanent
-        ? " Space is freed once the Recycle Bin is emptied."
+        ? ` Space is freed once the ${BIN} is emptied.`
         : item.allocated > 0
           ? ` ${bytes(item.allocated)} freed.`
           : "";
