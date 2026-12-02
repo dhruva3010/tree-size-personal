@@ -2,3 +2,6 @@
 **/*.rs.bk
 .DS_Store
 Thumbs.db
+/node_modules
+/dist
+/src-tauri/gen

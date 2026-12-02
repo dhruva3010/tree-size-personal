@@ -9,18 +9,45 @@ app that can also delete, rename, copy and move what it finds.
 | Step | What | State |
 | --- | --- | --- |
 | 1 | Scan engine and command line tool | Done |
-| 2 | Desktop app (Tauri) with a size-sorted tree | Next |
-| 3 | File management: delete, rename, copy, cut and paste | Planned |
+| 2 | Desktop app (Tauri) with a size-sorted tree | Done |
+| 3 | File management: delete, rename, copy, cut and paste | Next |
 | 4 | Optional extras: admin "turbo" scan, treemap, installer | Planned |
 
 ## Layout
 
 | Path | What |
 | --- | --- |
-| `crates/treescan` | The scan engine, as a library |
+| `crates/treescan` | The scan engine and the tree view logic, as a library |
 | `crates/treescan-cli` | `treescan`, a command line tool for trying and measuring the engine |
+| `crates/appcore` | What the app shows and does, without the window, so it can be tested anywhere |
+| `src-tauri` | The desktop app: a Tauri window around `appcore` |
+| `src` | The interface, in Svelte and TypeScript |
 
-## Try it
+## Run the app
+
+You need [Rust](https://rustup.rs) and [Node.js](https://nodejs.org) 22 or newer.
+
+```
+npm install
+npm run tauri dev
+```
+
+To build a release executable at `target\release\treesize-personal.exe`:
+
+```
+npm run tauri build -- --no-bundle
+```
+
+Pick a drive or choose a folder, and the tree shows what is in it, largest
+first. Click a column heading to sort by it. Double-click a folder, or use the
+arrow keys, to open and close it. Starting the app with a folder as its
+argument scans that folder straight away.
+
+The interface also runs on its own in a browser with made-up data, which is
+the quick way to work on how it looks: `npm run dev`, then open
+`http://localhost:1420`.
+
+## Try the engine from the command line
 
 ```
 cargo build --release
@@ -30,6 +57,16 @@ target\release\treescan.exe C:\Users --top 20 --depth 2
 It prints how long the scan took, how many items per second it read, how much
 memory the result takes, and the largest items. `treescan --help` lists the
 options.
+
+## How the app is put together
+
+The scan result stays in Rust. The interface never receives the whole tree:
+Rust keeps the list of rows that are currently visible, and the interface asks
+only for the slice that is on screen, so scrolling a folder with a million
+files costs the same as scrolling one with ten.
+
+The window may call the app's own commands and nothing else. There is no
+shell access, no file system access from the interface, and no remote content.
 
 ## How the engine works
 
@@ -71,8 +108,12 @@ the file system are not counted.
 cargo test
 cargo clippy --all-targets -- -D warnings
 cargo fmt --all
+npm run check
 ```
 
+Plain `cargo` commands leave the desktop app out, because it needs a web view
+to build. Add `--workspace` to include it.
+
 The engine also builds on Linux and macOS with a simple portable backend, so
-most of it can be developed and tested anywhere. The Windows backend is in
-`crates/treescan/src/platform/windows.rs`.
+most of the project can be developed and tested anywhere. The Windows backend
+is in `crates/treescan/src/platform/windows.rs`.
