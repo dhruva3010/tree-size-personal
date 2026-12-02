@@ -5,6 +5,7 @@
 
   import Icon from "./Icon.svelte";
   import { bytes, count } from "./format";
+  import { BIN } from "./platform";
   import { app, confirmDelete } from "./state.svelte";
 
   const pending = $derived(app.confirm!);
@@ -46,7 +47,7 @@
   </div>
   <div class="body">
     <h2 id="confirm-title">
-      {pending.permanent ? "Delete this permanently?" : "Move this to the Recycle Bin?"}
+      {pending.permanent ? "Delete this permanently?" : `Move this to the ${BIN}?`}
     </h2>
     <p class="path" title={item.path}>{item.path}</p>
     <p class="facts num">
@@ -57,7 +58,7 @@
       {/if}
     </p>
     {#if pending.permanent}
-      <p class="warning">This cannot be undone. It will not go to the Recycle Bin.</p>
+      <p class="warning">This cannot be undone. It will not go to the {BIN}.</p>
     {/if}
   </div>
   <div class="buttons">
@@ -67,7 +68,7 @@
     {:else}
       <button class="button" onclick={cancel}>Cancel</button>
       <button class="button primary" use:focusFirst onclick={confirmDelete}>
-        Move to Recycle Bin
+        Move to {BIN}
       </button>
     {/if}
   </div>

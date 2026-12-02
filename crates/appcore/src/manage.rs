@@ -1,5 +1,5 @@
 //! File management on a scan result: delete, rename, copy, move, refresh and
-//! show in File Explorer.
+//! show in the file manager.
 //!
 //! Every action works in three steps. With the result locked it looks up
 //! what to act on. With the lock released it does the work on disk, which
@@ -439,7 +439,7 @@ fn target_state(session: &Session, id: NodeId) -> OnDisk {
     }
 }
 
-/// Shows the item `id` in File Explorer.
+/// Shows the item `id` in the file manager, which on Windows is File Explorer.
 pub fn reveal(slot: &Slot, id: NodeId) -> Result<(), String> {
     let path = item(slot, id)?.path;
     if std::fs::symlink_metadata(&path).is_err() {
@@ -767,7 +767,7 @@ mod tests {
         assert!(item(&slot, ROOT).is_err());
     }
 
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn deleting_to_the_recycle_bin() {
         let (_dir, root, slot) = scanned();

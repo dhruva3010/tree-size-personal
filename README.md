@@ -1,8 +1,19 @@
 # tree-size-personal
 
-A fast, memory efficient disk space analyzer for Windows, written in Rust. It
+A fast, memory efficient disk space analyzer for Windows and Linux, written in Rust. It
 shows where disk space goes, largest first, and can delete, rename, copy and
 move what it finds, with the sizes following along without a new scan.
+
+## Download
+
+Ready-made downloads for Windows and Linux are on the
+[Releases page](https://github.com/dhruva3010/tree-size-personal/releases):
+an installer and a portable zip for Windows, and a `.deb`, an AppImage and a
+plain archive for Linux. Each release says which file is for what.
+
+Windows is the main target and has a fast scanner of its own for NTFS. The
+Linux build uses a simpler portable scanner and sends deleted files to the
+Trash.
 
 ## Status
 
@@ -155,7 +166,20 @@ npm run check
 ```
 
 Plain `cargo` commands leave the desktop app out, because it needs a web view
-to build. Add `--workspace` to include it.
+to build. Add `--workspace` to include it. On Linux that needs the WebKitGTK
+4.1 development package (`libwebkit2gtk-4.1-dev` on Ubuntu).
+
+### Making a release
+
+1. Set the new version in `Cargo.toml`, `src-tauri/tauri.conf.json` and
+   `package.json`. All three must agree.
+2. Merge that, then push a tag with the same number, such as `v0.2.0`.
+
+The `Release` workflow builds the Windows and Linux downloads, starts the
+Linux app once to see that it runs, and publishes everything with checksums
+on the Releases page. It can also be started by hand from the Actions tab. A
+pull request that changes the packaging runs the same builds without
+publishing.
 
 The engine also builds on Linux and macOS with a simple portable backend, so
 most of the project can be developed and tested anywhere. The Windows backend

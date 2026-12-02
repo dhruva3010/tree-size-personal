@@ -1,0 +1,210 @@
+name: Release
+
+# Builds the downloads for Windows and Linux and puts them on the Releases
+# page.
+#
+# To release: set the same version in Cargo.toml, src-tauri/tauri.conf.json
+# and package.json, merge that, then push a tag named after it, such as
+# v0.2.0. Or start this workflow by hand and type the version.
+#
+# A pull request that changes the packaging runs the builds too, without
+# publishing anything, so a broken package is found before release day.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: Version to release, such as 0.2.0. It must be the version in the code.
+        required: true
+  pull_request:
+    paths:
+      - .github/workflows/release.yml
+      - .github/release-notes.md
+      - src-tauri/tauri.conf.json
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  version:
+    name: Check the version
+    runs-on: ubuntu-latest
+    outputs:
+      version: ${{ steps.read.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - id: read
+        env:
+          ASKED: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.event_name == 'push' && github.ref_name || '' }}
+        run: |
+          app=$(jq -r .version src-tauri/tauri.conf.json)
+          crates=$(sed -n '/^\[workspace.package\]/,/^\[/s/^version = "\(.*\)"/\1/p' Cargo.toml)
+          interface=$(jq -r .version package.json)
+          echo "App $app, crates $crates, interface $interface, asked for '${ASKED}'"
+          if [ "$app" != "$crates" ] || [ "$app" != "$interface" ]; then
+            echo "::error::The version is not the same in Cargo.toml, src-tauri/tauri.conf.json and package.json."
+            exit 1
+          fi
+          if [ -n "$ASKED" ] && [ "${ASKED#v}" != "$app" ]; then
+            echo "::error::Asked to release ${ASKED#v}, but the code says $app."
+            exit 1
+          fi
+          echo "version=$app" >> "$GITHUB_OUTPUT"
+
+  windows:
+    name: Windows downloads
+    needs: version
+    runs-on: windows-latest
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Build the app and its installer
+        run: npx tauri build --bundles nsis
+      - name: Build the command line tool
+        run: cargo build --release -p treescan-cli
+
+      - name: Collect the downloads
+        shell: pwsh
+        run: |
+          $name = "tree-size-personal-$env:VERSION-windows-x64"
+          New-Item -ItemType Directory out | Out-Null
+          $setup = Get-ChildItem target\release\bundle\nsis\*-setup.exe
+          if (@($setup).Count -ne 1) { Write-Error "Expected one installer, found $(@($setup).Count)"; exit 1 }
+          Copy-Item $setup.FullName "out\$name-setup.exe"
+          Compress-Archive -Path target\release\treesize-personal.exe, target\release\treescan.exe -DestinationPath "out\$name-portable.zip"
+          Get-ChildItem out | Format-Table Name, Length
+      - uses: actions/upload-artifact@v4
+        with:
+          name: downloads-windows
+          path: out/*
+          if-no-files-found: error
+
+  linux:
+    name: Linux downloads
+    needs: version
+    # An older Ubuntu on purpose: what is built here also runs on newer ones,
+    # but not the other way round.
+    runs-on: ubuntu-22.04
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install what the app is built against
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev libgtk-3-dev librsvg2-dev libssl-dev \
+            build-essential curl wget file patchelf xvfb imagemagick
+      - name: Install Rust
+        run: |
+          rustup toolchain install stable --profile minimal --no-self-update
+          rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+
+      - name: Build the app and its packages
+        env:
+          # The packaging tool's own strip does not know newer binaries.
+          NO_STRIP: "true"
+        run: npx tauri build --bundles deb,appimage
+      - name: Build the command line tool
+        run: cargo build --release -p treescan-cli
+
+      # Start the real app on a folder under a screen that is not there, give
+      # it time to scan and draw, check it is still running, and keep a
+      # picture of it.
+      - name: Start the app and take a screenshot
+        run: |
+          # A screen that is not there has no graphics card to draw with.
+          export WEBKIT_DISABLE_DMABUF_RENDERER=1 WEBKIT_DISABLE_COMPOSITING_MODE=1
+          xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
+            target/release/treesize-personal /usr/share &
+            app=$!
+            sleep 20
+            if ! kill -0 "$app" 2>/dev/null; then
+              echo "::error::The app exited early"
+              exit 1
+            fi
+            import -window root "$RUNNER_TEMP/linux-app.png" || true
+            kill "$app"
+          '
+      - uses: actions/upload-artifact@v4
+        with:
+          name: linux-app-screenshot
+          path: ${{ runner.temp }}/linux-app.png
+          if-no-files-found: warn
+
+      - name: Collect the downloads
+        run: |
+          name="tree-size-personal-$VERSION-linux"
+          mkdir out
+          cp target/release/bundle/deb/*.deb "out/$name-amd64.deb"
+          cp target/release/bundle/appimage/*.AppImage "out/$name-x86_64.AppImage"
+          tar -czf "out/$name-x86_64.tar.gz" -C target/release treesize-personal treescan
+          ls -l out
+      - uses: actions/upload-artifact@v4
+        with:
+          name: downloads-linux
+          path: out/*
+          if-no-files-found: error
+
+  publish:
+    name: Publish on the Releases page
+    if: github.event_name != 'pull_request'
+    needs: [version, windows, linux]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: downloads-*
+          path: out
+          merge-multiple: true
+      - name: Add checksums
+        working-directory: out
+        run: |
+          sha256sum * > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+      - name: Create the release, or refresh its files
+        run: |
+          tag="v$VERSION"
+          if gh release view "$tag" > /dev/null 2>&1; then
+            gh release upload "$tag" out/* --clobber
+          else
+            gh release create "$tag" out/* \
+              --target "$GITHUB_SHA" \
+              --title "Tree Size Personal $VERSION" \
+              --notes-file .github/release-notes.md \
+              --generate-notes
+          fi
+          gh release view "$tag" --json url --jq .url
