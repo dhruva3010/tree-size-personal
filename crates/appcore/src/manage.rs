@@ -257,7 +257,16 @@ pub fn item(slot: &Slot, id: NodeId) -> Result<ItemInfo, String> {
 }
 
 /// Deletes the items `ids`: to the Recycle Bin, or for good if `permanent`.
-pub fn delete(slot: &Slot, ids: &[NodeId], permanent: bool) -> Result<Change, String> {
+///
+/// A permanent delete counts the files it removes in `progress` and stops
+/// if that is cancelled. The Recycle Bin is in the hands of the system,
+/// which reports nothing until it is done and cannot be stopped.
+pub fn delete(
+    slot: &Slot,
+    ids: &[NodeId],
+    permanent: bool,
+    progress: &OpProgress,
+) -> Result<Change, String> {
     let (serial, targets) = plan(slot, |s| s.targets(ids))?;
 
     let mut problems = Problems::default();
@@ -266,6 +275,9 @@ pub fn delete(slot: &Slot, ids: &[NodeId], permanent: bool) -> Result<Change, St
     // Folders that may have lost some of their contents but are still there.
     let mut partial = Vec::new();
     for target in &targets {
+        if progress.is_cancelled() {
+            break;
+        }
         match target.on_disk() {
             OnDisk::AsScanned => {}
             OnDisk::Missing => {
@@ -278,24 +290,21 @@ pub fn delete(slot: &Slot, ids: &[NodeId], permanent: bool) -> Result<Change, St
                 continue;
             }
         }
-        let result = if permanent {
-            fileops::delete_permanently(&target.path).map_err(|e| e.to_string())
+        let is_gone = if permanent {
+            fileops::delete_permanently(&target.path, progress, &mut problems)
         } else {
             fileops::recycle(&target.path)
+                .map_err(|reason| problems.add(&target.path, reason))
+                .is_ok()
         };
-        match result {
-            Ok(()) => {
-                gone.push(target.id);
-                deleted += 1;
-            }
-            Err(reason) => {
-                problems.add(&target.path, reason);
-                if target.real_dir {
-                    partial.push(target.id);
-                }
-            }
+        if is_gone {
+            gone.push(target.id);
+            deleted += 1;
+        } else if target.real_dir {
+            partial.push(target.id);
         }
     }
+    let cancelled = progress.is_cancelled();
 
     apply(slot, serial, |session| {
         for id in gone {
@@ -306,7 +315,7 @@ pub fn delete(slot: &Slot, ids: &[NodeId], permanent: bool) -> Result<Change, St
                 problems.add(&session.tree.path(id), reason);
             }
         }
-        session.change(deleted, problems, false, None)
+        session.change(deleted, problems, cancelled, None)
     })
 }
 
@@ -524,7 +533,7 @@ mod tests {
         let (_dir, root, slot) = scanned();
         let before = lock(&slot).as_ref().unwrap().summary();
 
-        let change = delete(&slot, &[id(&slot, "top.bin")], true).unwrap();
+        let change = delete(&slot, &[id(&slot, "top.bin")], true, &OpProgress::new()).unwrap();
         assert_eq!(change.done, 1);
         assert!(change.problems.is_empty());
         assert_eq!(change.summary.files, before.files - 1);
@@ -534,7 +543,7 @@ mod tests {
 
         // A folder and something inside it: the inner one goes with it.
         let ids = [id(&slot, "big/inner/x"), id(&slot, "big"), id(&slot, "big")];
-        let change = delete(&slot, &ids, true).unwrap();
+        let change = delete(&slot, &ids, true, &OpProgress::new()).unwrap();
         assert_eq!(change.done, 1);
         assert!(!root.join("big").exists());
         assert_eq!(change.summary.size, 5_000);
@@ -544,16 +553,47 @@ mod tests {
     }
 
     #[test]
+    fn a_delete_reports_progress_and_can_be_stopped() {
+        let (_dir, root, slot) = scanned();
+        let before = lock(&slot).as_ref().unwrap().summary();
+
+        // Stopped before it began: nothing is deleted and the list is right.
+        let progress = OpProgress::new();
+        progress.cancel();
+        let change = delete(&slot, &[id(&slot, "big")], true, &progress).unwrap();
+        assert!(change.cancelled);
+        assert_eq!(change.done, 0);
+        assert!(change.problems.is_empty());
+        assert_eq!(change.summary.size, before.size);
+        assert!(root.join("big").join("one.bin").is_file());
+        assert_matches_disk(&slot, &root);
+
+        let progress = OpProgress::new();
+        let change = delete(&slot, &[id(&slot, "big")], true, &progress).unwrap();
+        assert!(!change.cancelled);
+        assert_eq!(change.done, 1);
+        assert_eq!(progress.files(), 3);
+        assert_eq!(progress.bytes(), 401_000);
+        assert_matches_disk(&slot, &root);
+    }
+
+    #[test]
     fn the_scanned_folder_is_never_changed() {
         let (_dir, root, slot) = scanned();
-        assert!(delete(&slot, &[ROOT], true).is_err());
-        assert!(delete(&slot, &[id(&slot, "top.bin"), ROOT], true).is_err());
+        assert!(delete(&slot, &[ROOT], true, &OpProgress::new()).is_err());
+        assert!(delete(
+            &slot,
+            &[id(&slot, "top.bin"), ROOT],
+            true,
+            &OpProgress::new()
+        )
+        .is_err());
         assert!(rename(&slot, ROOT, "other").is_err());
         let small = id(&slot, "small");
         let progress = OpProgress::new();
         assert!(paste(&slot, &[ROOT], small, Mode::Move, &progress).is_err());
         assert!(paste(&slot, &[ROOT], small, Mode::Copy, &progress).is_err());
-        assert!(delete(&slot, &[9_999], true).is_err());
+        assert!(delete(&slot, &[9_999], true, &OpProgress::new()).is_err());
         assert!(root.join("top.bin").is_file());
         assert_matches_disk(&slot, &root);
     }
@@ -567,7 +607,7 @@ mod tests {
         // The file was replaced by a folder with things in it.
         fs::remove_file(root.join("top.bin")).unwrap();
         write(&root.join("top.bin").join("valuable.doc"), 10);
-        let change = delete(&slot, &[top], true).unwrap();
+        let change = delete(&slot, &[top], true, &OpProgress::new()).unwrap();
         assert_eq!(change.done, 0);
         assert_eq!(change.problems.len(), 1);
         assert!(root.join("top.bin").join("valuable.doc").is_file());
@@ -576,7 +616,7 @@ mod tests {
 
         // Something already deleted elsewhere just leaves the list.
         fs::remove_dir_all(root.join("small")).unwrap();
-        let change = delete(&slot, &[small], true).unwrap();
+        let change = delete(&slot, &[small], true, &OpProgress::new()).unwrap();
         assert_eq!(change.done, 0);
         assert!(change.problems.is_empty());
         assert!(!has(&slot, "small"));
@@ -708,9 +748,15 @@ mod tests {
         assert_eq!(change.summary.allocated, before.allocated);
         assert_eq!(change.summary.files, before.files);
 
-        let change = delete(&slot, &[id(&slot, "one.bin")], true).unwrap();
+        let change = delete(&slot, &[id(&slot, "one.bin")], true, &OpProgress::new()).unwrap();
         assert_eq!(change.summary.size, before.size);
-        let change = delete(&slot, &[id(&slot, "small/same.bin")], true).unwrap();
+        let change = delete(
+            &slot,
+            &[id(&slot, "small/same.bin")],
+            true,
+            &OpProgress::new(),
+        )
+        .unwrap();
         assert_eq!(change.summary.size, before.size - 300_000);
         assert_matches_disk(&slot, &root);
     }
@@ -763,7 +809,7 @@ mod tests {
         assert!(apply(&slot, serial, |_| ()).is_err());
         *lock(&slot) = None;
         assert!(apply(&slot, serial, |_| ()).is_err());
-        assert!(delete(&slot, &[1], true).is_err());
+        assert!(delete(&slot, &[1], true, &OpProgress::new()).is_err());
         assert!(item(&slot, ROOT).is_err());
     }
 
@@ -772,7 +818,13 @@ mod tests {
     fn deleting_to_the_recycle_bin() {
         let (_dir, root, slot) = scanned();
         let before = lock(&slot).as_ref().unwrap().summary();
-        let change = delete(&slot, &[id(&slot, "big"), id(&slot, "top.bin")], false).unwrap();
+        let change = delete(
+            &slot,
+            &[id(&slot, "big"), id(&slot, "top.bin")],
+            false,
+            &OpProgress::new(),
+        )
+        .unwrap();
         assert_eq!(change.done, 2);
         assert!(change.problems.is_empty(), "{:?}", change.problems);
         assert!(!root.join("big").exists() && !root.join("top.bin").exists());

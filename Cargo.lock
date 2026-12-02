@@ -49,9 +49,10 @@ checksum = "2cb931c189b85683d69a5cfad41d4d418671e1ac413dd209f3f2fc31e3cfd902"
 
 [[package]]
 name = "appcore"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "libc",
+ "rayon",
  "serde",
  "serde_json",
  "tempfile",
@@ -3702,7 +3703,7 @@ dependencies = [
 
 [[package]]
 name = "treescan"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "rayon",
  "tempfile",
@@ -3711,7 +3712,7 @@ dependencies = [
 
 [[package]]
 name = "treescan-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "treescan",
  "windows-sys 0.101.0",
@@ -3719,7 +3720,7 @@ dependencies = [
 
 [[package]]
 name = "treesize-personal"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "appcore",
  "serde",

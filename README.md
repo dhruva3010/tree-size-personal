@@ -61,12 +61,18 @@ Right-click a row, or select it and use the keyboard:
 | Action | Key | What it does |
 | --- | --- | --- |
 | Move to Recycle Bin | `Del` | Asks first. The item can be restored from the Recycle Bin. |
-| Delete permanently | `Shift+Del` | Asks first, in red. This cannot be undone. |
+| Delete permanently | `Shift+Del` | Asks first, in red. This cannot be undone. Shows how many files are gone so far, and can be stopped. |
 | Rename | `F2` | Edits the name in place. `Enter` accepts, `Esc` cancels. |
 | Copy, Cut, Paste | `Ctrl+C`, `Ctrl+X`, `Ctrl+V` | Pastes into the selected folder, or next to the selected file. |
 | Read this folder again | `F5` | Picks up changes other programs made in that folder. |
 | Show in File Explorer | | Opens the folder with the item selected. |
 | Copy path | | Puts the full path on the clipboard. |
+
+A delete or copy that takes a while shows a bar with how far along it is,
+the time taken so far, and a Stop button. Moving a large folder to the
+Recycle Bin is done by Windows itself, which gives no numbers until it is
+finished and cannot be stopped, so there the bar only shows that it is still
+working.
 
 After each of these the sizes of every folder above are corrected at once.
 Nothing is scanned again, except a folder that just arrived by a copy or move.

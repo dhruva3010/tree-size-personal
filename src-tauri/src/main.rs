@@ -218,15 +218,42 @@ fn item(state: State<'_, AppState>, id: u32) -> Result<ItemInfo, String> {
     manage::item(&state.session, id)
 }
 
-/// Deletes items: to the Recycle Bin, or for good if `permanent`.
+/// Runs `work` on a thread of its own and reports `operation-progress`
+/// while it runs.
+fn with_progress<T: Send>(
+    app: &AppHandle,
+    progress: &OpProgress,
+    work: impl FnOnce() -> Result<T, String> + Send,
+) -> Result<T, String> {
+    std::thread::scope(|scope| {
+        let work = scope.spawn(work);
+        while !work.is_finished() {
+            std::thread::sleep(PROGRESS_INTERVAL);
+            let info = OperationProgress {
+                files: progress.files(),
+                bytes: progress.bytes(),
+            };
+            let _ = app.emit("operation-progress", info);
+        }
+        work.join()
+            .unwrap_or_else(|_| Err("The operation stopped unexpectedly.".to_owned()))
+    })
+}
+
+/// Deletes items: to the Recycle Bin, or for good if `permanent`. A
+/// permanent delete reports `operation-progress` while it runs.
 #[tauri::command(async)]
 fn delete_items(
+    app: AppHandle,
     state: State<'_, AppState>,
     ids: Vec<u32>,
     permanent: bool,
 ) -> Result<Change, String> {
-    let _operation = Operation::begin(&state)?;
-    manage::delete(&state.session, &ids, permanent)
+    let operation = Operation::begin(&state)?;
+    let progress = &operation.progress;
+    with_progress(&app, progress, || {
+        manage::delete(&state.session, &ids, permanent, progress)
+    })
 }
 
 #[tauri::command(async)]
@@ -248,22 +275,12 @@ fn paste_items(
     let operation = Operation::begin(&state)?;
     let progress = &operation.progress;
     let mode = if cut { Mode::Move } else { Mode::Copy };
-    std::thread::scope(|scope| {
-        let work = scope.spawn(|| manage::paste(&state.session, &ids, dest, mode, progress));
-        while !work.is_finished() {
-            std::thread::sleep(PROGRESS_INTERVAL);
-            let info = OperationProgress {
-                files: progress.files(),
-                bytes: progress.bytes(),
-            };
-            let _ = app.emit("operation-progress", info);
-        }
-        work.join()
-            .unwrap_or_else(|_| Err("The operation stopped unexpectedly.".to_owned()))
+    with_progress(&app, progress, || {
+        manage::paste(&state.session, &ids, dest, mode, progress)
     })
 }
 
-/// Asks the running copy or move to stop.
+/// Asks the running copy, move or permanent delete to stop.
 #[tauri::command]
 fn cancel_operation(state: State<'_, AppState>) {
     if let Some(progress) = lock(&state.operation).as_ref() {

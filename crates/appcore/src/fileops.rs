@@ -10,11 +10,15 @@ use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::Mutex;
+
+use rayon::prelude::*;
 
 /// The most problems one operation lists. The rest are only counted.
 pub const MAX_PROBLEMS: usize = 50;
 
-/// Counters of a running copy or move, shared with whoever shows them.
+/// Counters of a running copy, move or delete, shared with whoever shows
+/// them.
 #[derive(Debug, Default)]
 pub struct OpProgress {
     files: AtomicU64,
@@ -42,7 +46,7 @@ impl OpProgress {
         self.files.load(Ordering::Relaxed)
     }
 
-    /// Bytes written so far.
+    /// Bytes written so far, or freed so far by a delete.
     pub fn bytes(&self) -> u64 {
         self.bytes.load(Ordering::Relaxed)
     }
@@ -154,15 +158,131 @@ pub fn is_real_dir(path: &Path) -> io::Result<bool> {
 }
 
 /// Deletes `path` for good. A folder goes with everything in it. A link is
-/// removed without touching what it points to.
-pub fn delete_permanently(path: &Path) -> io::Result<()> {
-    let kind = fs::symlink_metadata(path)?.file_type();
-    if kind.is_symlink() {
-        remove_link(path, kind)
-    } else if kind.is_dir() {
-        fs::remove_dir_all(path)
+/// removed without touching what it points to. Returns whether `path` is
+/// gone.
+///
+/// A folder is emptied on several threads at once, and `progress` counts the
+/// files as they go. What cannot be deleted, such as a file another program
+/// has open, is left where it is and listed in `problems`, and the rest is
+/// still deleted. If `progress` is cancelled the delete stops where it is.
+pub fn delete_permanently(path: &Path, progress: &OpProgress, problems: &mut Problems) -> bool {
+    let meta = match fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) => {
+            problems.add(path, e.to_string());
+            return false;
+        }
+    };
+    let kind = meta.file_type();
+    if kind.is_dir() && !kind.is_symlink() {
+        return delete_dir(path, progress, &Mutex::new(problems));
+    }
+    let (removed, size) = if kind.is_symlink() {
+        (remove_link(path, kind), 0)
     } else {
-        remove_file(path)
+        (remove_file(path), meta.len())
+    };
+    match removed {
+        Ok(()) => {
+            progress.add_file();
+            progress.add_bytes(size);
+            true
+        }
+        Err(e) => {
+            problems.add(path, e.to_string());
+            false
+        }
+    }
+}
+
+/// Deletes the folder `dir` and everything in it. Returns whether it is gone.
+///
+/// This walks the folder itself instead of leaving it to
+/// `std::fs::remove_dir_all`, which can neither report how far it is nor be
+/// stopped, and gives up at the first file it cannot delete.
+fn delete_dir(dir: &Path, progress: &OpProgress, problems: &Mutex<&mut Problems>) -> bool {
+    let problem = |path: &Path, e: io::Error| {
+        let mut list = problems.lock().unwrap_or_else(|e| e.into_inner());
+        list.add(path, e.to_string());
+    };
+    // Whoever listed `dir` saw a folder. If it has been swapped for a link
+    // since, the link goes and what it points to is left alone.
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.file_type().is_symlink() => {
+            return match remove_link(dir, meta.file_type()) {
+                Ok(()) => true,
+                Err(e) => {
+                    problem(dir, e);
+                    false
+                }
+            };
+        }
+        Ok(_) => {}
+        Err(e) => {
+            problem(dir, e);
+            return false;
+        }
+    }
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) => {
+            problem(dir, e);
+            return false;
+        }
+    };
+
+    let mut folders = Vec::new();
+    let mut emptied = true;
+    for entry in entries {
+        if progress.is_cancelled() {
+            return false;
+        }
+        let entry = match entry {
+            Ok(entry) => entry,
+            Err(e) => {
+                problem(dir, e);
+                emptied = false;
+                continue;
+            }
+        };
+        let path = entry.path();
+        let removed = match entry.file_type() {
+            Ok(kind) if kind.is_symlink() => remove_link(&path, kind).map(|()| 0),
+            Ok(kind) if kind.is_dir() => {
+                folders.push(path);
+                continue;
+            }
+            Ok(_) => {
+                // On Windows the size comes with the listing, at no cost.
+                let size = entry.metadata().map_or(0, |m| m.len());
+                remove_file(&path).map(|()| size)
+            }
+            Err(e) => Err(e),
+        };
+        match removed {
+            Ok(size) => {
+                progress.add_file();
+                progress.add_bytes(size);
+            }
+            Err(e) => {
+                problem(&path, e);
+                emptied = false;
+            }
+        }
+    }
+
+    let folders_gone = (folders.par_iter())
+        .map(|folder| delete_dir(folder, progress, problems))
+        .reduce(|| true, |a, b| a && b);
+    if !emptied || !folders_gone || progress.is_cancelled() {
+        return false;
+    }
+    match remove_dir(dir) {
+        Ok(()) => true,
+        Err(e) => {
+            problem(dir, e);
+            false
+        }
     }
 }
 
@@ -183,8 +303,21 @@ fn remove_link(path: &Path, _kind: fs::FileType) -> io::Result<()> {
 }
 
 fn remove_file(path: &Path) -> io::Result<()> {
-    match fs::remove_file(path) {
-        // Windows will not delete a read-only file until the mark is gone.
+    remove_despite_read_only(path, |path| fs::remove_file(path))
+}
+
+/// Removes the folder `dir`, which must be empty.
+fn remove_dir(dir: &Path) -> io::Result<()> {
+    remove_despite_read_only(dir, |dir| fs::remove_dir(dir))
+}
+
+/// Runs `remove` on `path`. If Windows refuses because the item is marked
+/// read-only, takes the mark off and tries once more.
+fn remove_despite_read_only(
+    path: &Path,
+    remove: impl Fn(&Path) -> io::Result<()>,
+) -> io::Result<()> {
+    match remove(path) {
         Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => {
             let mut permissions = fs::symlink_metadata(path)?.permissions();
             if !permissions.readonly() {
@@ -193,7 +326,7 @@ fn remove_file(path: &Path) -> io::Result<()> {
             #[allow(clippy::permissions_set_readonly_false)]
             permissions.set_readonly(false);
             fs::set_permissions(path, permissions)?;
-            fs::remove_file(path)
+            remove(path)
         }
         other => other,
     }
@@ -339,13 +472,21 @@ pub fn transfer(
     let complete =
         done.arrived && !progress.is_cancelled() && problems.list.len() + problems.more == before;
     if mode == Mode::Move && complete {
-        match delete_permanently(source) {
-            Ok(()) => done.source_gone = true,
-            Err(e) => problems.add(
-                source,
-                format!("It was copied, but the original could not be removed: {e}"),
-            ),
+        // With counters of its own: the copy has been counted already, and
+        // once it is complete the original goes whether or not Stop is
+        // pressed, so that nothing is left half moved.
+        let mut left_behind = Problems::default();
+        done.source_gone = delete_permanently(source, &OpProgress::new(), &mut left_behind);
+        for problem in left_behind.list {
+            problems.add(
+                &problem.path,
+                format!(
+                    "It was copied, but the original could not be removed: {}",
+                    problem.reason
+                ),
+            );
         }
+        problems.more += left_behind.more;
     }
     done
 }
@@ -654,19 +795,77 @@ mod tests {
         permissions.set_readonly(true);
         fs::set_permissions(&single, permissions).unwrap();
 
-        delete_permanently(&single).unwrap();
-        delete_permanently(&root.join("junk")).unwrap();
+        let progress = OpProgress::new();
+        let mut problems = Problems::default();
+        let mut delete = |path: &Path| delete_permanently(path, &progress, &mut problems);
+        assert!(delete(&single));
+        assert!(delete(&root.join("junk")));
         assert_eq!(names(&root), ["keep"]);
         assert!(root.join("keep").join("precious.txt").is_file());
 
         // Deleting a link on its own removes the link only.
         if linked {
             assert!(link_dir(&root.join("keep"), &root.join("alias")));
-            delete_permanently(&root.join("alias")).unwrap();
+            assert!(delete(&root.join("alias")));
             assert_eq!(names(&root), ["keep"]);
             assert!(root.join("keep").join("precious.txt").is_file());
         }
-        assert!(delete_permanently(&root.join("missing")).is_err());
+        // What was deleted is counted: three files, and a link or two.
+        assert_eq!(progress.bytes(), 5 + 1000 + 1000);
+        assert_eq!(progress.files(), if linked { 5 } else { 3 });
+        assert!(!delete(&root.join("missing")));
+        assert_eq!(problems.list.len(), 1, "{:?}", problems.list);
+    }
+
+    #[test]
+    fn a_big_delete_counts_every_file() {
+        let (_guard, root) = temp();
+        for folder in 0..40 {
+            for file in 0..25 {
+                let path = (root.join("junk").join(format!("d{folder}")))
+                    .join(format!("sub{}", file % 3))
+                    .join(format!("f{file}.bin"));
+                write(&path, 10);
+            }
+        }
+        write(&root.join("keep.txt"), 1);
+        let progress = OpProgress::new();
+        let mut problems = Problems::default();
+        assert!(delete_permanently(
+            &root.join("junk"),
+            &progress,
+            &mut problems
+        ));
+        assert_eq!(progress.files(), 1000);
+        assert_eq!(progress.bytes(), 10_000);
+        assert!(problems.is_empty());
+        assert_eq!(names(&root), ["keep.txt"]);
+    }
+
+    #[test]
+    fn a_cancelled_delete_leaves_the_rest() {
+        let (_guard, root) = temp();
+        for i in 0..50 {
+            write(
+                &root
+                    .join("junk")
+                    .join(format!("d{}", i % 5))
+                    .join(format!("{i}.bin")),
+                10,
+            );
+        }
+        let progress = OpProgress::new();
+        progress.cancel();
+        let mut problems = Problems::default();
+        assert!(!delete_permanently(
+            &root.join("junk"),
+            &progress,
+            &mut problems
+        ));
+        // Stopping is not a problem to report, and nothing was half deleted.
+        assert!(problems.is_empty());
+        assert_eq!(progress.files(), 0);
+        assert_eq!(names(&root.join("junk")).len(), 5);
     }
 
     #[cfg(any(windows, target_os = "linux"))]

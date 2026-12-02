@@ -4,24 +4,77 @@
 
   import Icon from "./Icon.svelte";
   import { bytes, count } from "./format";
-  import { app, cancelOperation, dismissNotice } from "./state.svelte";
+  import { app, cancelOperation, dismissNotice, type Busy } from "./state.svelte";
+
+  // A clock that only ticks while something runs, for the time taken so far.
+  let now = $state(Date.now());
+  $effect(() => {
+    if (!app.busy) return;
+    now = Date.now();
+    const timer = setInterval(() => (now = Date.now()), 500);
+    return () => clearInterval(timer);
+  });
+
+  /** How much is done, from 0 to 1, or null when there is no way to tell. */
+  function fraction(busy: Busy): number | null {
+    if (!busy.total) return null;
+    const done = busy.progress ?? { files: 0, bytes: 0 };
+    // A copy is measured in bytes, since one large file can be most of it.
+    // A delete is measured in files, since each takes about as long.
+    const [part, whole] =
+      busy.kind === "copy" && busy.total.bytes > 0
+        ? [done.bytes, busy.total.bytes]
+        : [done.files, busy.total.files];
+    return whole > 0 ? Math.min(1, part / whole) : null;
+  }
+
+  function numbers(busy: Busy): string {
+    const done = busy.progress;
+    if (!done) return busy.detail;
+    const files = (n: number) => `${count(n)} ${n === 1 ? "file" : "files"}`;
+    if (busy.kind === "delete") {
+      const of = busy.total ? ` of ${count(Math.max(busy.total.files, done.files))}` : "";
+      return `${count(done.files)}${of} files deleted, ${bytes(done.bytes)} freed`;
+    }
+    if (busy.kind === "copy" && busy.total && busy.total.bytes > 0) {
+      const whole = Math.max(busy.total.bytes, done.bytes);
+      return `${bytes(done.bytes)} of ${bytes(whole)}, ${files(done.files)}`;
+    }
+    return `${files(done.files)}, ${bytes(done.bytes)}`;
+  }
+
+  function elapsed(busy: Busy): string {
+    const seconds = Math.max(0, Math.floor((now - busy.startedAt) / 1000));
+    return `${Math.floor(seconds / 60)}:${String(seconds % 60).padStart(2, "0")}`;
+  }
 </script>
 
 {#if app.busy}
+  {@const busy = app.busy}
+  {@const done = fraction(busy)}
+  {@const line = numbers(busy)}
   <!-- While something runs, the list underneath is not to be changed. -->
   <div class="shield"></div>
-  <div class="card busy" role="status">
-    <span class="spinner"></span>
+  <div class="card busy" role="status" aria-live="off">
     <div class="text">
-      <strong>{app.busy.label}</strong>
-      {#if app.busy.progress}
-        <span class="num">
-          {count(app.busy.progress.files)}
-          {app.busy.progress.files === 1 ? "file" : "files"}, {bytes(app.busy.progress.bytes)}
-        </span>
-      {/if}
+      <div class="head">
+        <strong>{busy.label}</strong>
+        <span class="num time">{elapsed(busy)}</span>
+      </div>
+      <div
+        class="bar"
+        class:unknown={done === null}
+        role="progressbar"
+        aria-label={busy.label}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={done === null ? undefined : Math.round(done * 100)}
+      >
+        <span style:width={done === null ? undefined : `${done * 100}%`}></span>
+      </div>
+      {#if line}<span class="num">{line}</span>{/if}
     </div>
-    {#if app.busy.cancellable}
+    {#if busy.cancellable}
       <button class="button quiet" onclick={cancelOperation}>
         <Icon name="stop" size={12} />
         Stop
@@ -79,7 +132,9 @@
   /* A quick operation is over before this would even be read. */
   .busy {
     align-items: center;
-    animation: appear 0.15s 0.35s both;
+    width: min(460px, calc(100% - 32px));
+    padding: 12px 12px 12px 16px;
+    animation: appear 0.15s 0.3s both;
   }
 
   @keyframes appear {
@@ -98,14 +153,66 @@
     -webkit-user-select: text;
   }
 
+  .busy .text {
+    flex: 1;
+    gap: 7px;
+    padding: 0;
+  }
+
+  .head {
+    display: flex;
+    align-items: baseline;
+    gap: 12px;
+  }
+
+  .head strong {
+    flex: 1;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
   .text strong {
     font-weight: 600;
     overflow-wrap: anywhere;
   }
 
-  .text > span {
+  .text > span,
+  .time {
     color: var(--muted);
     font-size: 12px;
+  }
+
+  .bar {
+    position: relative;
+    height: 6px;
+    border-radius: 3px;
+    background: var(--track);
+    overflow: hidden;
+  }
+
+  .bar span {
+    display: block;
+    height: 100%;
+    border-radius: 3px;
+    background: var(--accent);
+    transition: width 0.15s linear;
+  }
+
+  /* No way to tell how far along it is: a piece that keeps moving. */
+  .bar.unknown span {
+    position: absolute;
+    width: 32%;
+    animation: slide 1.3s ease-in-out infinite;
+  }
+
+  @keyframes slide {
+    from {
+      left: -32%;
+    }
+    to {
+      left: 100%;
+    }
   }
 
   .mark {
@@ -145,21 +252,5 @@
   li .path {
     color: var(--text);
     overflow-wrap: anywhere;
-  }
-
-  .spinner {
-    width: 16px;
-    height: 16px;
-    border: 2px solid var(--track);
-    border-top-color: var(--accent);
-    border-radius: 50%;
-    animation: spin 0.8s linear infinite;
-    flex: none;
-  }
-
-  @keyframes spin {
-    to {
-      transform: rotate(360deg);
-    }
   }
 </style>

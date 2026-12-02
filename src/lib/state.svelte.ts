@@ -1,7 +1,7 @@
 // What the whole interface knows, and the actions that change it.
 
 import { backend } from "./api";
-import { bytes } from "./format";
+import { bytes, count } from "./format";
 import { BIN } from "./platform";
 import type {
   Change,
@@ -14,6 +14,25 @@ import type {
   SortKey,
   Summary,
 } from "./types";
+
+/** A file operation that is running, and how far along it is. */
+export interface Busy {
+  label: string;
+  /** A line for when there are no numbers to show. */
+  detail: string;
+  /** The counters, once the first ones have arrived. */
+  progress: OperationProgress | null;
+  /** How much there is to do, when that is known, for a bar that fills up. */
+  total: { files: number; bytes: number } | null;
+  /** What the operation does, which decides how the numbers are worded. */
+  kind: "delete" | "copy" | "other";
+  cancellable: boolean;
+  /** When it started, in milliseconds as `Date.now()` gives them. */
+  startedAt: number;
+}
+
+/** What `run` needs to know to show an operation while it runs. */
+type Showing = Pick<Busy, "label"> & Partial<Pick<Busy, "detail" | "total" | "kind" | "cancellable">>;
 
 /** A short message about what a file operation did, or could not do. */
 export interface Notice {
@@ -54,7 +73,7 @@ export const app = $state({
   /** A delete waiting for a yes or no. */
   confirm: null as { item: ItemInfo; permanent: boolean; index: number } | null,
   /** The file operation that is running. */
-  busy: null as { label: string; progress: OperationProgress | null; cancellable: boolean } | null,
+  busy: null as Busy | null,
   notice: null as Notice | null,
 });
 
@@ -190,15 +209,22 @@ function applyChange(change: Change) {
  * result when nothing went wrong, or returns "" to say nothing.
  */
 async function run(
-  label: string,
-  cancellable: boolean,
+  showing: Showing,
   work: () => Promise<Change>,
   describe: (change: Change) => string,
   /** Runs on success, just before the rows are read again. */
   settle?: (change: Change) => void,
 ): Promise<Change | null> {
   if (app.busy || app.phase !== "ready") return null;
-  app.busy = { label, progress: null, cancellable };
+  app.busy = {
+    detail: "",
+    total: null,
+    kind: "other",
+    cancellable: false,
+    ...showing,
+    progress: null,
+    startedAt: Date.now(),
+  };
   notify(null);
   try {
     const change = await work();
@@ -258,11 +284,28 @@ export async function confirmDelete() {
   if (!pending) return;
   app.confirm = null;
   const { item, permanent, index } = pending;
+  const files = item.isDir && !item.isLink ? item.files : 1;
   await run(
-    permanent ? `Deleting ${item.name}` : `Moving ${item.name} to the ${BIN}`,
-    false,
+    permanent
+      ? {
+          label: `Deleting ${item.name}`,
+          kind: "delete",
+          total: { files, bytes: item.size },
+          cancellable: true,
+        }
+      : {
+          label: `Moving ${item.name} to the ${BIN}`,
+          // The system does this part and says nothing until it is done.
+          detail:
+            files > 1
+              ? `The system is moving ${count(files)} files. A large folder can take a while.`
+              : "",
+        },
     () => backend.deleteItems([item.id], permanent),
     (change) => {
+      if (change.cancelled && change.done === 0) {
+        return `Stopped. What was already deleted is gone, and the rest of ${item.name} is still there.`;
+      }
       if (change.done === 0) {
         return change.problems.length > 0 ? "" : `${item.name} was already gone, so it was taken off the list.`;
       }
@@ -274,12 +317,15 @@ export async function confirmDelete() {
           : "";
       return `${where} ${item.name}.${freed}`;
     },
-    () => {
+    (change) => {
       // What was copied or cut may have been inside what is gone now.
       app.clipboard = null;
-      // Keep the selection where it was, on whatever row moved up.
-      app.selectedId = null;
-      app.selectIndex = index;
+      // Keep the selection where it was, on whatever row moved up. If the
+      // item is still there, it stays selected.
+      if (change.done > 0) {
+        app.selectedId = null;
+        app.selectIndex = index;
+      }
     },
   );
 }
@@ -292,7 +338,7 @@ export async function commitRename(id: number, oldName: string, newName: string)
   app.renamingId = null;
   const name = newName.trim();
   if (name === "" || name === oldName) return;
-  const change = await run(`Renaming ${oldName}`, false, () => backend.renameItem(id, name), () => "");
+  const change = await run({ label: `Renaming ${oldName}` }, () => backend.renameItem(id, name), () => "");
   if (change && app.clipboard?.id === id) app.clipboard.name = name;
 }
 
@@ -303,10 +349,16 @@ export function copyItem(id: number, name: string, cut: boolean) {
 /** Pastes what was copied or cut into `dest`, or into the folder `dest` is in. */
 export async function paste(dest: number) {
   const clip = app.clipboard;
-  if (!clip) return;
+  if (!clip || app.busy) return;
+  // How much there is to copy, for the bar. Without it the copy still runs.
+  const item = await backend.item(clip.id).catch(() => null);
   const change = await run(
-    clip.cut ? `Moving ${clip.name}` : `Copying ${clip.name}`,
-    true,
+    {
+      label: clip.cut ? `Moving ${clip.name}` : `Copying ${clip.name}`,
+      kind: "copy",
+      total: item && { files: item.isDir && !item.isLink ? item.files : 1, bytes: item.size },
+      cancellable: true,
+    },
     () => backend.pasteItems([clip.id], dest, clip.cut),
     (change) => {
       if (change.cancelled) return "Stopped. What was already copied has been kept.";
@@ -321,7 +373,7 @@ export async function paste(dest: number) {
 }
 
 export async function refreshFolder(id: number) {
-  await run("Reading the folder again", false, () => backend.refreshFolder(id), () => "");
+  await run({ label: "Reading the folder again" }, () => backend.refreshFolder(id), () => "");
 }
 
 export async function reveal(id: number) {
