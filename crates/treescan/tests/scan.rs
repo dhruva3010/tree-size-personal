@@ -298,25 +298,44 @@ fn unreadable_folders_are_reported() {
     }
 }
 
-/// Compares the size on disk the scanner reports with what Windows reports
-/// for each file individually.
+/// Compares the size on disk the scanner reads from directory listings with
+/// what Windows reports when each file is opened and asked individually.
 #[cfg(windows)]
 #[test]
 fn sizes_on_disk_match_windows() {
     use std::os::windows::ffi::OsStrExt;
+    use std::os::windows::io::AsRawHandle;
     use std::process::{Command, Stdio};
-    use windows_sys::Win32::Storage::FileSystem::GetCompressedFileSizeW;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileStandardInfo, GetCompressedFileSizeW, GetFileInformationByHandleEx, FILE_STANDARD_INFO,
+    };
 
-    fn size_on_disk(path: &Path) -> u64 {
+    /// The space allocated to the file, which is what "size on disk" means:
+    /// whole clusters for an ordinary file, less for a compressed one.
+    fn allocation_size(path: &Path) -> u64 {
+        let file = fs::File::open(path).unwrap();
+        // SAFETY: the struct is plain data, so all zeroes is valid.
+        let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+        // SAFETY: the handle is open and `info` is writable for its size.
+        let ok = unsafe {
+            GetFileInformationByHandleEx(
+                file.as_raw_handle() as _,
+                FileStandardInfo,
+                (&mut info as *mut FILE_STANDARD_INFO).cast(),
+                std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+            )
+        };
+        assert!(ok != 0, "FileStandardInfo failed for {}", path.display());
+        info.AllocationSize as u64
+    }
+
+    /// The compressed size, before rounding up to clusters. Shown for
+    /// reference only: for an ordinary file it is just the file size.
+    fn compressed_size(path: &Path) -> u64 {
         let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
         let mut high = 0u32;
         // SAFETY: `wide` is NUL terminated and `high` is writable.
         let low = unsafe { GetCompressedFileSizeW(wide.as_ptr(), &mut high) };
-        assert!(
-            low != u32::MAX || std::io::Error::last_os_error().raw_os_error() == Some(0),
-            "GetCompressedFileSizeW failed for {}",
-            path.display()
-        );
         (u64::from(high) << 32) | u64::from(low)
     }
 
@@ -331,40 +350,51 @@ fn sizes_on_disk_match_windows() {
             .unwrap_or(false)
     }
 
-    let (_guard, root) = temp_root();
+    let (guard, root) = temp_root();
     write(&root.join("plain.bin"), 300_000);
     write(&root.join("tiny.txt"), 10);
     write(&root.join("empty.txt"), 0);
     write(&root.join("ntfs-compressed.bin"), 1 << 20);
     write(&root.join("wof-compressed.bin"), 1 << 20);
-    let ntfs_compressed = compact(&["/C", "/Q"], &root.join("ntfs-compressed.bin"));
+    // `compact` does not accept the `\\?\` form of a path, so give it the
+    // plain one.
+    let plain_root = guard.path();
+    let ntfs_compressed = compact(&["/C", "/Q"], &plain_root.join("ntfs-compressed.bin"));
     let wof_compressed = compact(
         &["/C", "/Q", "/EXE:XPRESS4K"],
-        &root.join("wof-compressed.bin"),
+        &plain_root.join("wof-compressed.bin"),
+    );
+    eprintln!(
+        "ntfs compression applied: {ntfs_compressed}, wof compression applied: {wof_compressed}"
     );
 
     let outcome = scan_default(&root);
     let tree = &outcome.tree;
     eprintln!(
-        "{:<22} {:>10} {:>12} {:>12}",
-        "file", "size", "scanner", "windows"
+        "{:<22} {:>10} {:>12} {:>12} {:>12}",
+        "file", "size", "scanner", "allocation", "compressed"
     );
     for id in tree.sorted_children(ROOT, SortKey::Name, false) {
         let n = tree.node(id);
-        let windows = size_on_disk(&tree.path(id));
+        let path = tree.path(id);
         eprintln!(
-            "{:<22} {:>10} {:>12} {:>12}  flags {:#06x}",
+            "{:<22} {:>10} {:>12} {:>12} {:>12}  flags {:#06x}",
             tree.name(id),
             n.size,
             n.allocated,
-            windows,
+            allocation_size(&path),
+            compressed_size(&path),
             n.flags
         );
     }
 
-    let plain = tree.node(child(tree, ROOT, "plain.bin"));
-    assert_eq!(plain.allocated, size_on_disk(&root.join("plain.bin")));
-    assert_eq!(tree.node(child(tree, ROOT, "empty.txt")).allocated, 0);
+    let on_disk = |name: &str| tree.node(child(tree, ROOT, name)).allocated;
+    assert_eq!(
+        on_disk("plain.bin"),
+        allocation_size(&root.join("plain.bin"))
+    );
+    assert!(on_disk("plain.bin") >= 300_000);
+    assert_eq!(on_disk("empty.txt"), 0);
 
     if ntfs_compressed {
         let n = tree.node(child(tree, ROOT, "ntfs-compressed.bin"));
@@ -375,9 +405,9 @@ fn sizes_on_disk_match_windows() {
             n.allocated,
             n.size
         );
-        assert_eq!(n.allocated, size_on_disk(&root.join("ntfs-compressed.bin")));
+        assert_eq!(
+            n.allocated,
+            allocation_size(&root.join("ntfs-compressed.bin"))
+        );
     }
-    eprintln!(
-        "ntfs compression applied: {ntfs_compressed}, wof compression applied: {wof_compressed}"
-    );
 }
