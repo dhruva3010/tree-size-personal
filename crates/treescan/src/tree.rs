@@ -267,7 +267,7 @@ fn display_path(path: &Path) -> String {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct Builder(Tree);
@@ -315,7 +315,7 @@ mod tests {
         }
     }
 
-    fn sample() -> Tree {
+    pub(crate) fn sample() -> Tree {
         let mut b = Builder::new();
         let first = b.children(
             ROOT,

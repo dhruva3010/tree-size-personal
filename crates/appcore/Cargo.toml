@@ -1,0 +1,17 @@
+[package]
+name = "appcore"
+description = "What the desktop app shows and does, without the window"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+serde = { version = "1.0.229", features = ["derive"] }
+treescan = { path = "../treescan" }
+
+[dev-dependencies]
+serde_json = "1.0.154"
+tempfile = "3.27.0"
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }

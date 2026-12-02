@@ -1,6 +1,9 @@
 [workspace]
 resolver = "2"
-members = ["crates/treescan", "crates/treescan-cli"]
+members = ["crates/treescan", "crates/treescan-cli", "crates/appcore", "src-tauri"]
+# The desktop app needs a web view to build, so plain `cargo test` and friends
+# leave it out. Name it with `-p treesize-personal` or use `--workspace`.
+default-members = ["crates/treescan", "crates/treescan-cli", "crates/appcore"]
 
 [workspace.package]
 version = "0.1.0"

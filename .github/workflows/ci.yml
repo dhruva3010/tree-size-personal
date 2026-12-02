@@ -22,30 +22,84 @@ jobs:
         run: |
           rustup toolchain install stable --profile minimal --component clippy --component rustfmt --no-self-update
           rustup default stable
+      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+
+      - name: Interface, install
+        run: npm ci
+      - name: Interface, type check
+        run: npm run check
+      # The app embeds the built interface, so this comes before any Rust step
+      # that compiles the app.
+      - name: Interface, build
+        run: npm run build
+
       - name: Format
         run: cargo fmt --all -- --check
       - name: Lint
-        run: cargo clippy --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets -- -D warnings
       - name: Test
-        run: cargo test -- --nocapture
-      - name: Build release
-        run: cargo build --release
+        run: cargo test --workspace -- --nocapture
+
+      - name: Build the command line tool
+        run: cargo build --release -p treescan-cli
       # Twice: the first run reads from a cold disk, the second from cache.
-      # The totals of the two runs must agree.
       - name: Measure a scan of C:\Windows
         run: |
           target\release\treescan.exe C:\Windows --top 8 --quiet
           target\release\treescan.exe C:\Windows --top 0 --quiet --errors
+
+      - name: Build the app
+        run: npx tauri build --no-bundle
+      # Start the real app on a folder, give it time to scan and draw, check
+      # it is still running, and keep a picture of the screen.
+      - name: Start the app and take a screenshot
+        shell: pwsh
+        run: |
+          $app = Start-Process -FilePath target\release\treesize-personal.exe -ArgumentList '"C:\Program Files"' -PassThru
+          Start-Sleep -Seconds 25
+          if ($app.HasExited) {
+            Write-Error "The app exited early with code $($app.ExitCode)"
+            exit 1
+          }
+          Add-Type -AssemblyName System.Windows.Forms, System.Drawing
+          $screen = [System.Windows.Forms.SystemInformation]::VirtualScreen
+          $bitmap = New-Object System.Drawing.Bitmap $screen.Width, $screen.Height
+          $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+          $graphics.CopyFromScreen($screen.Left, $screen.Top, 0, 0, $bitmap.Size)
+          $bitmap.Save("$env:RUNNER_TEMP\app-screenshot.png")
+          "Memory in use by the app: {0:N1} MB" -f ((Get-Process -Id $app.Id).WorkingSet64 / 1MB)
+          Stop-Process -Id $app.Id
+
       - uses: actions/upload-artifact@v4
         with:
-          name: treescan-windows-x64
-          path: target/release/treescan.exe
+          name: tree-size-personal-windows-x64
+          path: |
+            target/release/treesize-personal.exe
+            target/release/treescan.exe
+          if-no-files-found: error
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-screenshot
+          path: ${{ runner.temp }}/app-screenshot.png
           if-no-files-found: error
 
   linux:
-    name: Linux (portable backend)
+    name: Linux (engine and interface)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - name: Interface
+        run: |
+          npm ci
+          npm run check
+          npm run build
       - name: Test
         run: cargo test

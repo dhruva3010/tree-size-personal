@@ -16,7 +16,9 @@ mod links;
 mod platform;
 mod scan;
 mod tree;
+mod view;
 mod wtf8;
 
 pub use scan::{scan, Progress, ProgressSnapshot, ScanError, ScanOptions, ScanOutcome};
 pub use tree::{flags, Node, NodeId, SortKey, Tree, ROOT};
+pub use view::{Row, View};

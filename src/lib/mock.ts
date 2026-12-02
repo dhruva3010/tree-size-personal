@@ -1,0 +1,287 @@
+// A stand-in for the Rust side, with made-up data, so the interface can run
+// in a plain browser during development. It is never part of a release build.
+//
+// Add `?hold` to the address to keep a scan running forever, which is handy
+// for working on the progress display.
+
+import type { Backend } from "./api";
+import type {
+  Drive,
+  Page,
+  ProgressInfo,
+  RowInfo,
+  SortKey,
+  Summary,
+  Toggled,
+} from "./types";
+import { Flag } from "./types";
+
+interface Node {
+  id: number;
+  name: string;
+  parent: Node | null;
+  children: Node[];
+  isDir: boolean;
+  size: number;
+  allocated: number;
+  files: number;
+  dirs: number;
+  modified: number;
+  flags: number;
+}
+
+/** A small seeded random number generator, so the data is the same each run. */
+function mulberry32(seed: number): () => number {
+  return () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const FOLDERS = [
+  "Users", "Windows", "Program Files", "Program Files (x86)", "ProgramData",
+  "Documents", "Downloads", "Pictures", "Videos", "Music", "Projects", "Games",
+  "AppData", "node_modules", "target", "cache", "Backups", "Steam", "System32",
+  "WinSxS", "Installer", "Temp", "logs", "assets", "src", "build", "Photos 2024",
+];
+const FILES = [
+  "pagefile.sys", "hiberfil.sys", "swapfile.sys", "setup.exe", "archive.zip",
+  "movie.mkv", "backup.vhdx", "photo.raw", "index.db", "report.pdf", "notes.txt",
+  "game.pak", "installer.msi", "data.bin", "thumbs.db", "song.flac", "disk.iso",
+  "model.safetensors", "trace.etl", "readme.md",
+];
+
+function buildTree(rootName: string): Node {
+  const random = mulberry32(42);
+  let nextId = 0;
+  const now = Math.floor(Date.UTC(2026, 10, 30) / 1000);
+  const pick = <T>(list: T[]) => list[Math.floor(random() * list.length)];
+
+  const make = (name: string, parent: Node | null, isDir: boolean): Node => ({
+    id: nextId++,
+    name,
+    parent,
+    children: [],
+    isDir,
+    size: 0,
+    allocated: 0,
+    files: 0,
+    dirs: 0,
+    modified: now - Math.floor(random() * 86_400 * 900),
+    flags: isDir ? Flag.Dir : 0,
+  });
+
+  const fill = (dir: Node, depth: number) => {
+    const used = new Set<string>();
+    const unique = (base: string) => {
+      let name = base;
+      for (let n = 2; used.has(name); n++) name = base.replace(/(\.\w+)?$/, ` (${n})$1`);
+      used.add(name);
+      return name;
+    };
+    const dirCount = depth >= 5 ? 0 : Math.floor(random() * (depth === 0 ? 9 : 5)) + (depth < 2 ? 2 : 0);
+    const fileCount = Math.floor(random() * 9) + (depth === 0 ? 3 : 1);
+
+    for (let i = 0; i < dirCount; i++) {
+      const child = make(unique(pick(FOLDERS)), dir, true);
+      dir.children.push(child);
+      if (random() < 0.04) {
+        child.flags |= Flag.Link;
+      } else if (random() < 0.03) {
+        child.flags |= Flag.Error;
+      } else {
+        fill(child, depth + 1);
+      }
+      dir.dirs += 1 + child.dirs;
+      dir.files += child.files;
+      dir.size += child.size;
+      dir.allocated += child.allocated;
+    }
+    for (let i = 0; i < fileCount; i++) {
+      const child = make(unique(pick(FILES)), dir, false);
+      child.size = Math.floor(Math.exp(random() * 22 + 2));
+      child.allocated = Math.ceil(child.size / 4096) * 4096;
+      const kind = random();
+      if (kind < 0.08) {
+        child.flags |= Flag.Compressed;
+        child.allocated = Math.ceil((child.size * 0.45) / 4096) * 4096;
+      } else if (kind < 0.11) {
+        child.flags |= Flag.HardLinkDup;
+      } else if (kind < 0.13) {
+        child.flags |= Flag.Cloud;
+        child.allocated = 0;
+      }
+      dir.children.push(child);
+      dir.files += 1;
+      if (!(child.flags & Flag.HardLinkDup)) {
+        dir.size += child.size;
+        dir.allocated += child.allocated;
+      }
+    }
+  };
+
+  const root = make(rootName, null, true);
+  fill(root, 0);
+  return root;
+}
+
+const DRIVES: Drive[] = [
+  { path: "C:\\", label: "Windows", kind: "fixed", fileSystem: "NTFS", total: 511e9, free: 86e9 },
+  { path: "D:\\", label: "Data", kind: "fixed", fileSystem: "NTFS", total: 2000e9, free: 1210e9 },
+  { path: "E:\\", label: "", kind: "removable", fileSystem: "exFAT", total: 64e9, free: 3.1e9 },
+];
+
+export function mockBackend(): Backend {
+  const hold = new URLSearchParams(location.search).has("hold");
+  const progressHandlers = new Set<(p: ProgressInfo) => void>();
+  const finishedHandlers = new Set<(s: Summary) => void>();
+
+  let root: Node | null = null;
+  let rows: { node: Node; depth: number }[] = [];
+  let expanded = new Set<number>();
+  let sort: SortKey = "allocated";
+  let descending = true;
+  let elapsedMs = 0;
+  let timer: ReturnType<typeof setInterval> | undefined;
+
+  const compare = (a: Node, b: Node) => {
+    const byName = a.name.localeCompare(b.name, undefined, { sensitivity: "base" });
+    let order: number;
+    switch (sort) {
+      case "allocated": order = a.allocated - b.allocated || a.size - b.size; break;
+      case "size": order = a.size - b.size || a.allocated - b.allocated; break;
+      case "files": order = a.files - b.files; break;
+      case "modified": order = a.modified - b.modified; break;
+      case "name": order = byName; break;
+    }
+    return (descending ? -order : order) || byName;
+  };
+
+  const pushChildren = (node: Node, depth: number, out: typeof rows) => {
+    for (const child of [...node.children].sort(compare)) {
+      out.push({ node: child, depth });
+      if (expanded.has(child.id)) pushChildren(child, depth + 1, out);
+    }
+  };
+
+  const rebuild = () => {
+    rows = [];
+    if (!root) return;
+    rows.push({ node: root, depth: 0 });
+    if (expanded.has(root.id)) pushChildren(root, 1, rows);
+  };
+
+  const toRow = ({ node, depth }: (typeof rows)[number]): RowInfo => ({
+    id: node.id,
+    depth,
+    name: node.name,
+    isDir: node.isDir,
+    expanded: expanded.has(node.id),
+    expandable: node.children.length > 0,
+    size: node.size,
+    allocated: node.allocated,
+    files: node.files,
+    dirs: node.dirs,
+    modified: node.modified,
+    flags: node.flags,
+    percent: node.parent
+      ? node.parent.allocated === 0
+        ? 0
+        : Math.min(100, (node.allocated / node.parent.allocated) * 100)
+      : 100,
+  });
+
+  const summary = (): Summary | null =>
+    root && {
+      root: root.name,
+      files: root.files,
+      dirs: root.dirs,
+      size: root.size,
+      allocated: root.allocated,
+      unreadable: 3,
+      elapsedMs,
+      cancelled: false,
+      memoryBytes: (root.files + root.dirs) * 75,
+      rows: rows.length,
+    };
+
+  const finish = (path: string) => {
+    clearInterval(timer);
+    timer = undefined;
+    root = buildTree(path);
+    expanded = new Set([root.id]);
+    rebuild();
+    for (const handler of finishedHandlers) handler(summary()!);
+  };
+
+  return {
+    listDrives: async () => DRIVES,
+    pickFolder: async () => "C:\\Users\\me\\Projects",
+    startupPath: async () => new URLSearchParams(location.search).get("scan"),
+    startScan: async (path) => {
+      if (timer) throw new Error("A scan is already running.");
+      root = null;
+      rows = [];
+      const started = performance.now();
+      timer = setInterval(() => {
+        elapsedMs = performance.now() - started;
+        const files = Math.floor(elapsedMs * 310);
+        const progress: ProgressInfo = {
+          files,
+          dirs: Math.floor(files / 7),
+          size: files * 310_000,
+          allocated: files * 290_000,
+          unreadable: Math.floor(elapsedMs / 500),
+          elapsedMs,
+        };
+        for (const handler of progressHandlers) handler(progress);
+        if (!hold && elapsedMs > 1200) finish(path);
+      }, 100);
+    },
+    cancelScan: async () => {
+      if (timer) finish("C:\\");
+    },
+    summary: async () => summary(),
+    failures: async () => [
+      { path: "C:\\System Volume Information", reason: "Access is denied. (os error 5)" },
+      { path: "C:\\Windows\\System32\\config\\BFS", reason: "Access is denied. (os error 5)" },
+      { path: "C:\\Recovery", reason: "Access is denied. (os error 5)" },
+    ],
+    rows: async (start, end): Promise<Page> => ({
+      total: rows.length,
+      start: Math.min(start, rows.length),
+      rows: rows.slice(start, end).map(toRow),
+    }),
+    toggle: async (id): Promise<Toggled | null> => {
+      const index = rows.findIndex((r) => r.node.id === id);
+      if (index < 0) return null;
+      const { node } = rows[index];
+      if (expanded.has(id)) expanded.delete(id);
+      else if (node.children.length > 0) expanded.add(id);
+      rebuild();
+      return { index, expanded: expanded.has(id), total: rows.length };
+    },
+    setSort: async (key, desc) => {
+      sort = key;
+      descending = desc;
+      rebuild();
+      return rows.length;
+    },
+    collapseAll: async () => {
+      expanded = new Set(root ? [root.id] : []);
+      rebuild();
+      return rows.length;
+    },
+    onProgress: async (handler) => {
+      progressHandlers.add(handler);
+      return () => progressHandlers.delete(handler);
+    },
+    onFinished: async (handler) => {
+      finishedHandlers.add(handler);
+      return () => finishedHandlers.delete(handler);
+    },
+    onFailed: async () => () => {},
+  };
+}
