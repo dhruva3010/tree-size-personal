@@ -104,9 +104,11 @@ fn hard_links_are_counted_once() {
         .filter(|&&id| tree.node(id).has(flags::HARDLINK_DUP))
         .count();
     assert_eq!(flagged, 1, "exactly one of the two links is the extra one");
-    // Both still show their own size.
+    // Both still show their own size, and agree on it.
     assert_eq!(tree.node(data).size, 100_000);
     assert_eq!(tree.node(link).size, 100_000);
+    assert_eq!(tree.node(data).allocated, tree.node(link).allocated);
+    assert_eq!(tree.node(ROOT).allocated, tree.node(data).allocated);
 
     let options = ScanOptions {
         dedupe_hard_links: false,
@@ -410,4 +412,62 @@ fn sizes_on_disk_match_windows() {
             allocation_size(&root.join("ntfs-compressed.bin"))
         );
     }
+
+    // Compressed by Windows itself, as CompactOS does. The directory listing
+    // shows such a file as taking no space; the scanner must not.
+    if wof_compressed {
+        let n = tree.node(child(tree, ROOT, "wof-compressed.bin"));
+        assert!(n.allocated > 0, "shows nothing on disk");
+        assert!(n.allocated < n.size);
+        assert!(n.has(flags::COMPRESSED));
+        assert_eq!(
+            n.allocated,
+            allocation_size(&root.join("wof-compressed.bin"))
+        );
+    }
+}
+
+/// A hard-linked file that is compressed after it was linked: the listing of
+/// one link still shows the old size on disk. Whichever link the scan counts,
+/// the answer must be the file's real allocation.
+#[cfg(windows)]
+#[test]
+fn hard_links_report_the_current_size_on_disk() {
+    use std::process::{Command, Stdio};
+
+    let (guard, root) = temp_root();
+    write(&root.join("a").join("data.bin"), 1 << 20);
+    fs::create_dir(root.join("b")).unwrap();
+    fs::hard_link(
+        root.join("a").join("data.bin"),
+        root.join("b").join("link.bin"),
+    )
+    .unwrap();
+    let compressed = Command::new("compact")
+        .args(["/C", "/Q", "/EXE:XPRESS4K"])
+        .arg(guard.path().join("a").join("data.bin"))
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .map(|s| s.success())
+        .unwrap_or(false);
+    if !compressed {
+        eprintln!("compact is not available here; nothing to check");
+        return;
+    }
+
+    let outcome = scan_default(&root);
+    let tree = &outcome.tree;
+    let data = tree.node(child(tree, child(tree, ROOT, "a"), "data.bin"));
+    let link = tree.node(child(tree, child(tree, ROOT, "b"), "link.bin"));
+    eprintln!(
+        "data.bin: {} on disk, link.bin: {} on disk, total {}",
+        data.allocated,
+        link.allocated,
+        tree.node(ROOT).allocated
+    );
+    assert!(data.allocated > 0 && data.allocated < 1 << 20);
+    assert_eq!(data.allocated, link.allocated);
+    assert_eq!(tree.node(ROOT).allocated, data.allocated);
+    assert_eq!(tree.node(ROOT).size, 1 << 20);
 }

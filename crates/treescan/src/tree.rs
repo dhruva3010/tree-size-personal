@@ -47,6 +47,9 @@ pub struct Node {
     pub allocated: u64,
     pub(crate) name_off: u32,
     pub(crate) parent: NodeId,
+    /// For a folder, where its children start and how many there are. A file
+    /// has no children, so it keeps its link identity in these two fields
+    /// instead: see [`Node::link_id`].
     pub(crate) first_child: NodeId,
     pub(crate) child_count: u32,
     /// Number of files below this folder. Zero for a file.
@@ -73,7 +76,22 @@ impl Node {
 
     /// Number of direct children.
     pub fn child_count(&self) -> u32 {
-        self.child_count
+        if self.is_dir() {
+            self.child_count
+        } else {
+            0
+        }
+    }
+
+    /// For a file, the identity that all hard links to the same data share,
+    /// or `links::NO_LINK` if it is not known. Not meaningful for a folder.
+    pub(crate) fn link_id(&self) -> u64 {
+        (u64::from(self.child_count) << 32) | u64::from(self.first_child)
+    }
+
+    /// Splits a link identity into the two fields a file node keeps it in.
+    pub(crate) fn link_fields(link_id: u64) -> (NodeId, u32) {
+        (link_id as u32, (link_id >> 32) as u32)
     }
 }
 
@@ -124,7 +142,7 @@ impl Tree {
     /// Ids of the direct children of `id`, in the order they were found.
     pub fn children(&self, id: NodeId) -> Range<NodeId> {
         let n = &self.nodes[id as usize];
-        if n.child_count == 0 {
+        if !n.is_dir() || n.child_count == 0 {
             0..0
         } else {
             n.first_child..n.first_child + n.child_count

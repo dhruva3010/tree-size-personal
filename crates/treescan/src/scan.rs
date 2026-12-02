@@ -7,11 +7,14 @@
 //! memory copy, so threads spend nearly all their time in the file system.
 
 use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
 use std::io;
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
+
+use rayon::prelude::*;
 
 use crate::links::{LinkSet, NO_LINK};
 use crate::platform::{self, DirBuf, DirPath, Volume};
@@ -148,6 +151,7 @@ pub fn scan(root: &Path, options: &ScanOptions, progress: &Progress) -> io::Resu
             nodes,
             names: Vec::new(),
             links: volume.link_set(options.dedupe_hard_links),
+            multi_links: Vec::new(),
             errors: Vec::new(),
         }),
         volume,
@@ -155,11 +159,11 @@ pub fn scan(root: &Path, options: &ScanOptions, progress: &Progress) -> io::Resu
     };
 
     pool.scope(|scope| scan_dir(scope, &shared, root_dir, ROOT));
-    drop(pool);
 
     let Build {
         mut nodes,
         mut names,
+        multi_links,
         errors,
         ..
     } = shared.build.into_inner().unwrap_or_else(|e| e.into_inner());
@@ -171,6 +175,10 @@ pub fn scan(root: &Path, options: &ScanOptions, progress: &Progress) -> io::Resu
         names,
         root_path,
     };
+    if !progress.is_cancelled() {
+        recheck_hard_links(&pool, &mut tree, multi_links);
+    }
+    drop(pool);
     tree.finalize();
 
     Ok(ScanOutcome {
@@ -192,6 +200,8 @@ struct Build {
     nodes: Vec<Node>,
     names: Vec<u8>,
     links: LinkSet,
+    /// Link identities that were seen more than once.
+    multi_links: Vec<u64>,
     errors: Vec<ScanError>,
 }
 
@@ -208,6 +218,7 @@ fn scan_dir<'s>(scope: &rayon::Scope<'s>, shared: &'s Shared<'s>, dir: DirPath, 
     buf.clear();
 
     let result = platform::read_dir(&dir, &shared.volume, &mut buf);
+    platform::refine(&dir, &mut buf);
     let first_child = append(shared, node, &buf, result.err());
 
     if let Some(first_child) = first_child {
@@ -255,12 +266,15 @@ fn append(
 
             for entry in &buf.entries {
                 let mut entry_flags = entry.flags;
+                let (mut first_child, mut child_count) = (0, 0);
                 if entry_flags & flags::DIR != 0 {
                     dirs += 1;
                 } else {
                     files += 1;
+                    (first_child, child_count) = Node::link_fields(entry.link_id);
                     if entry.link_id != NO_LINK && !build.links.insert(entry.link_id) {
                         entry_flags |= flags::HARDLINK_DUP;
+                        build.multi_links.push(entry.link_id);
                     } else {
                         size += entry.size;
                         allocated += entry.allocated;
@@ -271,8 +285,8 @@ fn append(
                     allocated: entry.allocated,
                     name_off: name_base + entry.name_off,
                     parent: node,
-                    first_child: 0,
-                    child_count: 0,
+                    first_child,
+                    child_count,
                     files: 0,
                     dirs: 0,
                     mtime: entry.mtime,
@@ -301,4 +315,44 @@ fn append(
     p.allocated.fetch_add(allocated, Ordering::Relaxed);
 
     first_child
+}
+
+/// Reads the sizes of hard-linked files again, from the files themselves.
+///
+/// A directory listing shows the sizes recorded for that one name. When a
+/// file has several names and was changed through one of them, for example
+/// compressed by Windows after it was linked, the other names can still show
+/// the old numbers. Asking the file directly gives every link the same,
+/// current answer, so totals do not depend on which link was found first.
+fn recheck_hard_links(pool: &rayon::ThreadPool, tree: &mut Tree, multi_links: Vec<u64>) {
+    if multi_links.is_empty() {
+        return;
+    }
+    let multi: HashSet<u64> = multi_links.into_iter().collect();
+    let is_multi = |n: &Node| !n.is_dir() && multi.contains(&n.link_id());
+
+    // One query per file, through the link that is being counted.
+    let counted: Vec<NodeId> = (tree.nodes.iter().enumerate())
+        .filter(|(_, n)| {
+            is_multi(n) && n.flags & (flags::HARDLINK_DUP | flags::LINK | flags::CLOUD) == 0
+        })
+        .map(|(i, _)| i as NodeId)
+        .collect();
+    let shared_tree = &*tree;
+    let sizes: HashMap<u64, (u64, u64)> = pool.install(|| {
+        counted
+            .par_iter()
+            .filter_map(|&id| {
+                let sizes = platform::file_sizes(&shared_tree.path(id)).ok()?;
+                Some((shared_tree.node(id).link_id(), sizes))
+            })
+            .collect()
+    });
+
+    for node in tree.nodes.iter_mut().filter(|n| is_multi(n)) {
+        if let Some(&(size, allocated)) = sizes.get(&node.link_id()) {
+            node.size = size;
+            node.allocated = allocated;
+        }
+    }
 }

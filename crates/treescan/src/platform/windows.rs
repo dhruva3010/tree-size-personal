@@ -16,9 +16,10 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_NO_MORE_FILES, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    CreateFileW, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo,
+    CreateFileW, FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, FileStandardInfo,
     GetFileInformationByHandleEx, GetVolumeInformationByHandleW, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
+    FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+    FILE_SHARE_WRITE, FILE_STANDARD_INFO, OPEN_EXISTING,
 };
 
 use super::{clamp_time, DirBuf, RawEntry};
@@ -321,4 +322,89 @@ pub(crate) fn bytes_to_os(bytes: &[u8]) -> OsString {
     let mut wide = Vec::with_capacity(bytes.len());
     push_utf16(&mut wide, bytes);
     OsString::from_wide(&wide)
+}
+
+/// Corrects entries whose listed size on disk cannot be right.
+///
+/// Files compressed by Windows itself (CompactOS, `compact /exe`, tools built
+/// on the same mechanism) keep their data in a side stream, and a directory
+/// listing shows them as taking no space at all. A file that has content but
+/// no allocation is therefore asked directly. Sparse files and cloud
+/// placeholders legitimately take no space and are left alone.
+pub(crate) fn refine(dir: &DirPath, buf: &mut DirBuf) {
+    const SEP: u16 = b'\\' as u16;
+    const TRUSTED: u16 = flags::DIR | flags::LINK | flags::CLOUD | flags::SPARSE;
+
+    for i in 0..buf.entries.len() {
+        let entry = &buf.entries[i];
+        if entry.size == 0 || entry.allocated != 0 || entry.flags & TRUSTED != 0 {
+            continue;
+        }
+        let name = entry.name_off as usize..entry.name_off as usize + entry.name_len as usize;
+
+        let path = &mut buf.io.path;
+        path.clear();
+        path.extend_from_slice(&dir.0);
+        if path.last() != Some(&SEP) {
+            path.push(SEP);
+        }
+        push_utf16(path, &buf.names[name]);
+        path.push(0);
+
+        if let Ok((_, allocated)) = query_sizes(path) {
+            let entry = &mut buf.entries[i];
+            entry.allocated = allocated;
+            if allocated != 0 && allocated < entry.size {
+                entry.flags |= flags::COMPRESSED;
+            }
+        }
+    }
+}
+
+/// The logical size and the size on disk of the file at `path`.
+pub(crate) fn file_sizes(path: &Path) -> io::Result<(u64, u64)> {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    query_sizes(&wide)
+}
+
+/// Opens the file for attributes only, which reads no data, and asks for its
+/// sizes. `path` must be NUL terminated.
+fn query_sizes(path: &[u16]) -> io::Result<(u64, u64)> {
+    debug_assert_eq!(path.last(), Some(&0));
+    // SAFETY: `path` is a NUL terminated UTF-16 string that outlives the
+    // call; the optional pointers are null.
+    let handle = unsafe {
+        CreateFileW(
+            path.as_ptr(),
+            FILE_READ_ATTRIBUTES,
+            FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+            ptr::null(),
+            OPEN_EXISTING,
+            FILE_FLAG_BACKUP_SEMANTICS,
+            ptr::null_mut(),
+        )
+    };
+    if handle == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let handle = Handle(handle);
+
+    // SAFETY: the struct is plain data, so all zeroes is valid.
+    let mut info: FILE_STANDARD_INFO = unsafe { std::mem::zeroed() };
+    // SAFETY: the handle is open and `info` is writable for its size.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(
+            handle.0,
+            FileStandardInfo,
+            ptr::from_mut(&mut info).cast(),
+            std::mem::size_of::<FILE_STANDARD_INFO>() as u32,
+        )
+    };
+    if ok == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    Ok((
+        info.EndOfFile.max(0) as u64,
+        info.AllocationSize.max(0) as u64,
+    ))
 }

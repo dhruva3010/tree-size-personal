@@ -109,3 +109,12 @@ pub(crate) fn read_dir(dir: &DirPath, vol: &Volume, buf: &mut DirBuf) -> io::Res
 pub(crate) fn bytes_to_os(bytes: &[u8]) -> OsString {
     OsStr::from_bytes(bytes).to_owned()
 }
+
+/// Nothing to do here: sizes from `lstat` are already those of the file.
+pub(crate) fn refine(_dir: &DirPath, _buf: &mut DirBuf) {}
+
+/// The logical size and the size on disk of the file at `path`.
+pub(crate) fn file_sizes(path: &Path) -> io::Result<(u64, u64)> {
+    let md = std::fs::symlink_metadata(path)?;
+    Ok((md.len(), md.blocks() * 512))
+}

@@ -41,17 +41,21 @@ No file is ever opened, and nothing is downloaded from cloud storage.
 **Memory.** The result is one flat array with a 48 byte record per file or
 folder, plus one shared pool of names. The children of a folder sit next to
 each other, so a folder only stores where they start and how many there are.
-In practice that is about 60 to 70 bytes per item including its name, so a
-drive with two million files needs roughly 130 MB.
+In practice that is about 75 bytes per item including its name, so a drive
+with two million files needs roughly 150 MB.
 
 **Accuracy.**
 
 * Both the logical size and the size on disk are kept. Size on disk reflects
   NTFS compression, sparse files and cloud placeholders that are not
   downloaded.
+* Files compressed by Windows itself (CompactOS, `compact /exe`, and tools
+  built on it) show as taking no space in a directory listing. Those files
+  are asked directly, so they report what they really occupy.
 * Data shared by several hard links is counted once. The extra links are
   still listed, marked as counted elsewhere. This matters most for
-  `C:\Windows\WinSxS`.
+  `C:\Windows\WinSxS`. Hard-linked files are also asked directly, because a
+  listing can show stale numbers for a link that was not the one last used.
 * Junctions, symbolic links and mount points are listed but not followed, so
   nothing is counted twice and a scan cannot loop.
 * Paths longer than 260 characters and names with any Unicode work.
