@@ -1,7 +1,10 @@
 // The one place the interface talks to the Rust side.
 
 import type {
+  Change,
   Drive,
+  ItemInfo,
+  OperationProgress,
   Page,
   ProgressInfo,
   ScanFailure,
@@ -26,6 +29,18 @@ export interface Backend {
   toggle(id: number): Promise<Toggled | null>;
   setSort(key: SortKey, descending: boolean): Promise<number>;
   collapseAll(): Promise<number>;
+  item(id: number): Promise<ItemInfo>;
+  /** Deletes to the Recycle Bin, or for good if `permanent`. */
+  deleteItems(ids: number[], permanent: boolean): Promise<Change>;
+  renameItem(id: number, name: string): Promise<Change>;
+  /** Copies the items into the folder `dest`, or moves them if `cut`. */
+  pasteItems(ids: number[], dest: number, cut: boolean): Promise<Change>;
+  cancelOperation(): Promise<void>;
+  /** Reads one folder again from disk. */
+  refreshFolder(id: number): Promise<Change>;
+  /** Shows an item in File Explorer. */
+  revealItem(id: number): Promise<void>;
+  onOperationProgress(handler: (progress: OperationProgress) => void): Promise<Unlisten>;
   onProgress(handler: (progress: ProgressInfo) => void): Promise<Unlisten>;
   onFinished(handler: (summary: Summary) => void): Promise<Unlisten>;
   onFailed(handler: (message: string) => void): Promise<Unlisten>;
@@ -49,6 +64,14 @@ async function tauriBackend(): Promise<Backend> {
     toggle: (id) => invoke("toggle", { id }),
     setSort: (key, descending) => invoke("set_sort", { key, descending }),
     collapseAll: () => invoke("collapse_all"),
+    item: (id) => invoke("item", { id }),
+    deleteItems: (ids, permanent) => invoke("delete_items", { ids, permanent }),
+    renameItem: (id, name) => invoke("rename_item", { id, name }),
+    pasteItems: (ids, dest, cut) => invoke("paste_items", { ids, dest, cut }),
+    cancelOperation: () => invoke("cancel_operation"),
+    refreshFolder: (id) => invoke("refresh_folder", { id }),
+    revealItem: (id) => invoke("reveal_item", { id }),
+    onOperationProgress: (handler) => on("operation-progress", handler),
     onProgress: (handler) => on("scan-progress", handler),
     onFinished: (handler) => on("scan-finished", handler),
     onFailed: (handler) => on("scan-failed", handler),

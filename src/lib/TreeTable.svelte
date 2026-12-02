@@ -3,10 +3,23 @@
   // Rust side keeps the full list of visible rows; this asks it for the slice
   // in view whenever the list is scrolled, resized or changed.
 
+  import ContextMenu, { type MenuItem } from "./ContextMenu.svelte";
   import Icon from "./Icon.svelte";
   import { backend } from "./api";
   import { bytes, count, date, percent } from "./format";
-  import { app, sortBy, toggle } from "./state.svelte";
+  import {
+    app,
+    askDelete,
+    commitRename,
+    copyItem,
+    copyPath,
+    paste,
+    refreshFolder,
+    reveal,
+    sortBy,
+    startRename,
+    toggle,
+  } from "./state.svelte";
   import { Flag, type RowInfo, type SortKey } from "./types";
 
   const ROW = 30;
@@ -27,7 +40,8 @@
   let height = $state(0);
   let rows = $state.raw<RowInfo[]>([]);
   let start = $state(0);
-  let selectedId = $state<number | null>(null);
+  /** The right-click menu, when it is open. */
+  let menu = $state<{ x: number; y: number; row: RowInfo; index: number } | null>(null);
   /** A row to select once it has been loaded, after a jump with the keyboard. */
   let pendingIndex = -1;
   let request = 0;
@@ -47,26 +61,41 @@
       rows = page.rows;
       start = page.start;
       if (page.total !== app.total) app.total = page.total;
+      // After a delete the selection stays in place, on the row that moved up.
+      if (app.selectIndex !== null) {
+        const index = app.selectIndex;
+        app.selectIndex = null;
+        select(index);
+      }
       if (pendingIndex >= 0) {
         const row = rows[pendingIndex - start];
-        if (row) selectedId = row.id;
+        if (row) app.selectedId = row.id;
         pendingIndex = -1;
+      }
+      // After a paste or a rename the item it was about is brought into view.
+      if (app.scrollTo !== null) {
+        const index = app.scrollTo;
+        app.scrollTo = null;
+        scrollToRow(index);
       }
     });
   });
 
+  // Once a menu, a dialog or an operation is over, the keyboard goes back to
+  // the list.
+  $effect(() => {
+    if (menu || app.confirm || app.busy || app.renamingId !== null) return;
+    queueMicrotask(() => {
+      if (document.activeElement === document.body) viewport?.focus();
+    });
+  });
+
   function selectedIndex(): number {
-    const i = rows.findIndex((r) => r.id === selectedId);
+    const i = rows.findIndex((r) => r.id === app.selectedId);
     return i < 0 ? -1 : start + i;
   }
 
-  function select(index: number) {
-    if (app.total === 0) return;
-    index = Math.max(0, Math.min(app.total - 1, index));
-    const row = rows[index - start];
-    if (row) selectedId = row.id;
-    else pendingIndex = index;
-
+  function scrollToRow(index: number) {
     if (!viewport) return;
     const top = index * ROW;
     const visible = height - HEADER;
@@ -74,10 +103,123 @@
     else if (top + ROW > viewport.scrollTop + visible) viewport.scrollTop = top + ROW - visible;
   }
 
+  function select(index: number) {
+    if (app.total === 0) return;
+    index = Math.max(0, Math.min(app.total - 1, index));
+    const row = rows[index - start];
+    if (row) app.selectedId = row.id;
+    else pendingIndex = index;
+    scrollToRow(index);
+  }
+
   async function toggleRow(row: RowInfo) {
     if (!row.expandable) return;
-    selectedId = row.id;
+    app.selectedId = row.id;
     await toggle(row.id);
+  }
+
+  function openMenu(row: RowInfo, index: number, x: number, y: number) {
+    app.selectedId = row.id;
+    menu = { x, y, row, index };
+  }
+
+  /** Opens the menu from the keyboard, just below the selected row. */
+  function openMenuAtRow(row: RowInfo, index: number) {
+    if (!viewport) return;
+    const box = viewport.getBoundingClientRect();
+    const y = box.top + HEADER + (index + 1) * ROW - viewport.scrollTop;
+    openMenu(row, index, box.left + row.depth * 18 + 48, Math.min(y, box.bottom));
+  }
+
+  function closeMenu() {
+    menu = null;
+    viewport?.focus();
+  }
+
+  function menuItems(row: RowInfo, index: number): MenuItem[] {
+    // The scanned folder itself can be looked at and pasted into, not changed.
+    const isRoot = row.depth === 0;
+    const clip = app.clipboard;
+    return [
+      { label: "Show in File Explorer", icon: "reveal", action: () => reveal(row.id) },
+      { label: "Copy path", icon: "path", action: () => copyPath(row.id) },
+      {
+        label: "Read this folder again",
+        icon: "refresh",
+        keys: "F5",
+        action: () => refreshFolder(row.id),
+      },
+      "separator",
+      {
+        label: "Copy",
+        icon: "copy",
+        keys: "Ctrl+C",
+        disabled: isRoot,
+        action: () => copyItem(row.id, row.name, false),
+      },
+      {
+        label: "Cut",
+        icon: "cut",
+        keys: "Ctrl+X",
+        disabled: isRoot,
+        action: () => copyItem(row.id, row.name, true),
+      },
+      {
+        label: clip ? `Paste ${clip.name}` : "Paste",
+        icon: "paste",
+        keys: "Ctrl+V",
+        disabled: !clip,
+        action: () => paste(row.id),
+      },
+      {
+        label: "Rename",
+        icon: "rename",
+        keys: "F2",
+        disabled: isRoot,
+        action: () => startRename(row.id),
+      },
+      "separator",
+      {
+        label: "Move to Recycle Bin",
+        icon: "trash",
+        keys: "Del",
+        disabled: isRoot,
+        action: () => askDelete(row.id, false, index),
+      },
+      {
+        label: "Delete permanently",
+        icon: "trash",
+        keys: "Shift+Del",
+        danger: true,
+        disabled: isRoot,
+        action: () => askDelete(row.id, true, index),
+      },
+    ];
+  }
+
+  /** Puts the keyboard in the name box, with the name selected up to its extension. */
+  function editName(input: HTMLInputElement, row: RowInfo) {
+    input.focus();
+    const dot = row.name.lastIndexOf(".");
+    input.setSelectionRange(0, row.isDir || dot <= 0 ? row.name.length : dot);
+  }
+
+  function finishRename(row: RowInfo, value: string) {
+    // Enter and Escape have already dealt with it by the time the box closes.
+    if (app.renamingId !== row.id) return;
+    commitRename(row.id, row.name, value);
+  }
+
+  function onRenameKey(event: KeyboardEvent, row: RowInfo) {
+    // Keys typed into the name must not move the selection in the list.
+    event.stopPropagation();
+    if (event.key === "Enter") {
+      finishRename(row, (event.currentTarget as HTMLInputElement).value);
+      viewport?.focus();
+    } else if (event.key === "Escape") {
+      app.renamingId = null;
+      viewport?.focus();
+    }
   }
 
   function onKeydown(event: KeyboardEvent) {
@@ -130,8 +272,35 @@
       case " ":
         if (row) toggleRow(row);
         break;
-      default:
-        return;
+      case "F2":
+        if (row && row.depth > 0) startRename(row.id);
+        break;
+      case "Delete":
+        if (row && row.depth > 0) askDelete(row.id, event.shiftKey, index);
+        break;
+      case "F5":
+        // Without a selection, the whole scanned folder is read again.
+        refreshFolder(row ? row.id : 0);
+        break;
+      case "ContextMenu":
+        if (row) openMenuAtRow(row, index);
+        break;
+      case "F10":
+        if (!event.shiftKey || !row) return;
+        openMenuAtRow(row, index);
+        break;
+      default: {
+        if (!(event.ctrlKey || event.metaKey) || event.altKey) return;
+        const key = event.key.toLowerCase();
+        if (key === "c" || key === "x") {
+          if (row && row.depth > 0) copyItem(row.id, row.name, key === "x");
+        } else if (key === "v") {
+          // Without a selection, into the scanned folder itself.
+          paste(row ? row.id : 0);
+        } else {
+          return;
+        }
+      }
     }
     event.preventDefault();
   }
@@ -173,6 +342,7 @@
   bind:clientHeight={height}
   onscroll={() => (scrollTop = viewport!.scrollTop)}
   onkeydown={onKeydown}
+  oncontextmenu={(event) => event.preventDefault()}
 >
   <div class="header grid" role="row">
     {#each columns as column}
@@ -196,19 +366,24 @@
 
   <div class="spacer" style:height="{app.total * ROW}px">
     <div class="window" style:transform="translateY({start * ROW}px)">
-      {#each rows as row (row.id)}
+      {#each rows as row, i (row.id)}
         <!-- svelte-ignore a11y_click_events_have_key_events -->
         <div
           class="row grid"
-          class:selected={row.id === selectedId}
+          class:selected={row.id === app.selectedId}
           class:dim={(row.flags & (Flag.Hidden | Flag.System)) !== 0}
+          class:cut={app.clipboard?.cut && app.clipboard.id === row.id}
           role="row"
           tabindex="-1"
           aria-level={row.depth + 1}
-          aria-selected={row.id === selectedId}
+          aria-selected={row.id === app.selectedId}
           aria-expanded={row.expandable ? row.expanded : undefined}
-          onclick={() => (selectedId = row.id)}
+          onclick={() => (app.selectedId = row.id)}
           ondblclick={() => toggleRow(row)}
+          oncontextmenu={(event) => {
+            event.preventDefault();
+            openMenu(row, start + i, event.clientX, event.clientY);
+          }}
         >
           <div class="name" role="gridcell" style:padding-left="{row.depth * 18 + 6}px">
             {#if row.expandable}
@@ -230,7 +405,22 @@
             <span class="kind" class:folder={row.isDir}>
               <Icon name={row.isDir ? "folder" : "file"} size={16} />
             </span>
-            <span class="label" title={row.name}>{row.name}</span>
+            {#if app.renamingId === row.id}
+              <input
+                class="rename"
+                value={row.name}
+                aria-label="New name"
+                spellcheck="false"
+                autocomplete="off"
+                use:editName={row}
+                onkeydown={(event) => onRenameKey(event, row)}
+                onblur={(event) => finishRename(row, event.currentTarget.value)}
+                onclick={(event) => event.stopPropagation()}
+                ondblclick={(event) => event.stopPropagation()}
+              />
+            {:else}
+              <span class="label" title={row.name}>{row.name}</span>
+            {/if}
             {#each badges(row) as badge}
               <span class="badge" class:warn={badge.tone === "warn"} title={badge.title}>
                 {badge.text}
@@ -252,6 +442,10 @@
     </div>
   </div>
 </div>
+
+{#if menu}
+  <ContextMenu x={menu.x} y={menu.y} items={menuItems(menu.row, menu.index)} onclose={closeMenu} />
+{/if}
 
 <style>
   .viewport {
@@ -410,6 +604,28 @@
   .dim .label,
   .dim .kind {
     opacity: 0.62;
+  }
+
+  /* Cut and waiting to be pasted somewhere else. */
+  .cut .label,
+  .cut .kind {
+    opacity: 0.4;
+  }
+
+  .rename {
+    flex: 1;
+    min-width: 0;
+    height: 24px;
+    margin: 0 -1px;
+    padding: 0 6px;
+    border: 1px solid var(--accent);
+    border-radius: 6px;
+    background: var(--surface);
+    color: var(--text);
+    font: inherit;
+    outline: none;
+    user-select: text;
+    -webkit-user-select: text;
   }
 
   .badge {

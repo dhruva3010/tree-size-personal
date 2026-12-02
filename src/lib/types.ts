@@ -66,6 +66,49 @@ export interface ScanFailure {
   reason: string;
 }
 
+/** What the interface needs to know about one item before acting on it. */
+export interface ItemInfo {
+  id: number;
+  name: string;
+  /** The full path, as File Explorer shows it. */
+  path: string;
+  isDir: boolean;
+  isLink: boolean;
+  /** The scanned folder itself. */
+  isRoot: boolean;
+  size: number;
+  allocated: number;
+  files: number;
+  dirs: number;
+}
+
+/** Something a file operation could not do. */
+export interface ProblemInfo {
+  path: string;
+  reason: string;
+}
+
+/** The state of things after a file operation. */
+export interface Change {
+  summary: Summary;
+  /** Number of items the operation was carried out on. */
+  done: number;
+  problems: ProblemInfo[];
+  /** Problems beyond the ones listed. */
+  moreProblems: number;
+  cancelled: boolean;
+  /** The item to select now, if the operation points at one. */
+  focus: number | null;
+  /** The row `focus` is on, if it is visible. */
+  focusIndex: number | null;
+}
+
+/** Counters of a running copy or move. */
+export interface OperationProgress {
+  files: number;
+  bytes: number;
+}
+
 export type SortKey = "allocated" | "size" | "name" | "files" | "modified";
 
 /** Bits of `RowInfo.flags`. They mirror `treescan::flags`. */

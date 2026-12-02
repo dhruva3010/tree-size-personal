@@ -186,6 +186,9 @@ impl Session {
 
     /// Reads the folder `id` again from disk, with everything in it.
     fn rescan(&mut self, id: NodeId) -> Result<(), String> {
+        // If the folder cannot be read now, say a drive was unplugged, keep
+        // what the scan found rather than emptying the list.
+        std::fs::read_dir(self.tree.path(id)).map_err(|e| e.to_string())?;
         let children: Vec<NodeId> = self.tree.children(id).collect();
         for child in children {
             self.tree.remove(child);
@@ -737,6 +740,19 @@ mod tests {
         assert!(refresh(&slot, id(&slot, "small")).is_err());
         assert!(!has(&slot, "small"));
         assert_matches_disk(&slot, &root);
+    }
+
+    #[test]
+    fn a_folder_that_cannot_be_read_keeps_its_contents_in_the_list() {
+        let (dir, root, slot) = scanned();
+        let before = lock(&slot).as_ref().unwrap().summary();
+        // The whole scanned folder disappears, as when a drive is unplugged.
+        drop(dir);
+        assert!(!root.exists());
+        assert!(refresh(&slot, ROOT).is_err());
+        let after = lock(&slot).as_ref().unwrap().summary();
+        assert_eq!((after.files, after.size), (before.files, before.size));
+        assert!(has(&slot, "big/inner/x"));
     }
 
     #[test]

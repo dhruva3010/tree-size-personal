@@ -11,7 +11,16 @@
     | "collapse"
     | "stop"
     | "warning"
-    | "sort";
+    | "sort"
+    | "trash"
+    | "copy"
+    | "cut"
+    | "paste"
+    | "rename"
+    | "reveal"
+    | "path"
+    | "check"
+    | "close";
 
   let { name, size = 16 }: { name: Name; size?: number } = $props();
 </script>
@@ -65,5 +74,30 @@
     <path d="M8 6.25v3M8 11.2h.01" />
   {:else if name === "sort"}
     <path d="M8 3.25v9.5M4.5 9.25 8 12.75l3.5-3.5" />
+  {:else if name === "trash"}
+    <path d="M2.75 4.25h10.5M6.25 4.25v-1.5h3.5v1.5M4 4.25l.6 8.6c.05.63.57 1.15 1.25 1.15h4.3c.68 0 1.2-.52 1.25-1.15l.6-8.6" />
+    <path d="M6.75 7v4M9.25 7v4" />
+  {:else if name === "copy"}
+    <rect x="5.25" y="5.25" width="8" height="8.5" rx="1.5" />
+    <path d="M10.75 5.25v-1.5c0-.83-.67-1.5-1.5-1.5h-5c-.83 0-1.5.67-1.5 1.5v5.5c0 .83.67 1.5 1.5 1.5h1" />
+  {:else if name === "cut"}
+    <circle cx="4.25" cy="11.75" r="1.75" />
+    <circle cx="11.75" cy="11.75" r="1.75" />
+    <path d="M5.3 10.3 12.5 2.25M10.7 10.3 3.5 2.25" />
+  {:else if name === "paste"}
+    <path d="M5.75 3.25h-1.5c-.83 0-1.5.67-1.5 1.5v8c0 .83.67 1.5 1.5 1.5h7.5c.83 0 1.5-.67 1.5-1.5v-8c0-.83-.67-1.5-1.5-1.5h-1.5" />
+    <rect x="5.75" y="1.75" width="4.5" height="3" rx="1" />
+  {:else if name === "rename"}
+    <path d="m9.6 3.4 3 3M2.75 13.25l.6-3.1 7.4-7.4a1.4 1.4 0 0 1 2 0l.5.5a1.4 1.4 0 0 1 0 2l-7.4 7.4-3.1.6Z" />
+  {:else if name === "reveal"}
+    <path d="M9.25 2.75h4v4M13.25 2.75 7.5 8.5" />
+    <path d="M11.75 9.5v2.75c0 .83-.67 1.5-1.5 1.5h-6c-.83 0-1.5-.67-1.5-1.5v-6c0-.83.67-1.5 1.5-1.5H7" />
+  {:else if name === "path"}
+    <path d="M6.75 9.25a2.75 2.75 0 0 0 3.9 0l2.1-2.1a2.75 2.75 0 0 0-3.9-3.9l-.6.6" />
+    <path d="M9.25 6.75a2.75 2.75 0 0 0-3.9 0l-2.1 2.1a2.75 2.75 0 0 0 3.9 3.9l.6-.6" />
+  {:else if name === "check"}
+    <path d="m3.25 8.5 3 3 6.5-7" />
+  {:else if name === "close"}
+    <path d="m4 4 8 8M12 4l-8 8" />
   {/if}
 </svg>
