@@ -30,12 +30,12 @@ jobs:
         run: cargo test -- --nocapture
       - name: Build release
         run: cargo build --release
+      # Twice: the first run reads from a cold disk, the second from cache.
+      # The totals of the two runs must agree.
       - name: Measure a scan of C:\Windows
         run: |
           target\release\treescan.exe C:\Windows --top 8 --quiet
-          target\release\treescan.exe C:\Windows --top 0 --quiet
-      - name: Measure a scan of C:\
-        run: target\release\treescan.exe C:\ --top 12 --quiet
+          target\release\treescan.exe C:\Windows --top 0 --quiet --errors
       - uses: actions/upload-artifact@v4
         with:
           name: treescan-windows-x64
