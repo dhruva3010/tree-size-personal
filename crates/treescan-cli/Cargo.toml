@@ -1,0 +1,16 @@
+[package]
+name = "treescan-cli"
+description = "Command line front end for the treescan engine"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[[bin]]
+name = "treescan"
+path = "src/main.rs"
+
+[dependencies]
+treescan = { path = "../treescan" }
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.101.0", features = ["Win32_Foundation", "Win32_System_ProcessStatus", "Win32_System_Threading"] }
